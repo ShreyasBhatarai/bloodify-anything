@@ -100,7 +100,17 @@ only this plugin. A separate test that the agent never saw then compared them:
 | Fixed cases | 16 of 16 match |
 | Random inputs | 826 of 826 match |
 
-This is one small app. It shows that the method works, not that every app will go as well.
+That is one small app. A larger one is `jp`, the command line of jmespath.py: about 1,300 lines of Python. One agent
+converted it with Bloodify and another with a different tool,
+[QromaDigital/blood-anything](https://github.com/QromaDigital/blood-anything). Neither saw the tests:
+
+| Port made with | Fixed cases | Random inputs |
+|---|---|---|
+| Bloodify Anything | 710 of 710 match | 3,899 of 3,899 match |
+| blood-anything | 710 of 710 match | 3,899 of 3,899 match |
+
+It was a tie, on one app, with tests that we wrote. [`benchmarks/jp`](benchmarks/jp) has both ports, the tests, speeds and
+the limits of this comparison. Two apps show that the method can work, not that every app will go as well.
 
 ## How it works
 

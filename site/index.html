@@ -188,9 +188,18 @@ port: exit 0
               <td>Fixed cases</td><td class="num">16 of 16</td></tr>
             <tr><td>Random inputs the agent never saw</td><td class="num">826 of 826</td></tr>
           </tbody>
+          <tbody>
+            <tr><th scope="rowgroup" rowspan="2"><a href="https://github.com/ShreyasBhatarai/bloodify-anything/tree/main/benchmarks/jp">jp</a>
+              <span>about 1,300 lines of Python, now 100% Blood</span></th>
+              <td>Fixed cases the agent never saw</td><td class="num">710 of 710</td></tr>
+            <tr><td>Random inputs the agent never saw</td><td class="num">3,899 of 3,899</td></tr>
+          </tbody>
         </table>
-        <p>A fresh AI agent wrote this port with only the plugin and the original app. We then rebuilt it separately and ran
-          these tests. This is one small app. It shows that the method can work, not that every app will go as well.</p>
+        <p>Fresh AI agents wrote these ports with only the plugin and the original app. We then rebuilt each one separately and
+          ran these tests. Two apps show that the method can work, not that every app will go as well.</p>
+        <p>We also gave jp to an agent with a different tool, blood-anything. Its port matched every test too, so it was a tie.
+          We wrote the tests ourselves. <a href="https://github.com/ShreyasBhatarai/bloodify-anything/tree/main/benchmarks/jp">Read
+          the full comparison, with its limits</a>.</p>
         <p>The project’s own tests also build the example port and compare it with the original on Linux x86-64 and
           Apple Silicon. <a href="https://github.com/ShreyasBhatarai/bloodify-anything/actions/workflows/ci.yml">See the test runs</a>.</p>
       </section>
@@ -203,7 +212,7 @@ port: exit 0
         <dl>
           <div><dt>Command-line apps only</dt><dd>Servers, desktop apps and mobile apps are not covered.</dd></div>
           <div><dt>Passing is evidence, not proof</dt><dd>An input that nobody tried can still give a different answer.</dd></div>
-          <div><dt>Small so far</dt><dd>No larger app has been shown to work yet.</dd></div>
+          <div><dt>Few apps so far</dt><dd>The largest app converted yet has about 1,300 lines of code.</dd></div>
           <div><dt>Not tested everywhere</dt><dd>Linux on ARM, Codex and Cursor have not been tried.</dd></div>
           <div><dt>No package downloads in Docker</dt><dd>When Blood runs in Docker, <code>blood pkg add</code> cannot
             download packages. The port is also a Linux program.</dd></div>

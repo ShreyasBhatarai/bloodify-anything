@@ -51,6 +51,16 @@ Each case runs in its own new temporary folder holding only `files`. Reject abso
   the port's path as seen from there.
 The original always runs on the host with `[sys.executable, worker.py]`.
 
+## Where varied inputs come from
+Each is a recorded case with one or a few changes. New values come from fixed lists of values that languages
+treat differently, from the other cases, and from the source of the original: its short strings, and its numbers
+with the two numbers next to them (149.9, 150.0 and 150.1 for 150.0). One regular expression finds these in
+any language with common quotes; it is not a parser, so it misses some and picks up some useless ones. Only files named in the
+original's command are read, 1 MB of each, and nothing from a compiled program. The same seed, cases and source
+give the same inputs, unless a found mismatch was shrunk and saved in between.
+
 ## Safety
 Varied inputs change only stdin, file contents and arguments that are neither paths nor flags. Never invent absolute paths.
+Strings from the source that look like a path, a file name or a flag are not used. The others go into stdin and
+files only, never into arguments: there, one could be a command that nobody chose to run.
 Containers run with `--network none`, a memory cap, and the project mounted; downloads are checked against pinned SHA-256.

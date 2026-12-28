@@ -6,6 +6,8 @@ import re
 import shlex
 import shutil
 
+MOST_SOURCE = 1 << 20  # bytes read of each file of the original
+
 
 class UsageError(Exception):
     """The command was used wrongly; the message says what to do."""
@@ -107,6 +109,16 @@ class Project:
         if not shutil.which(out[0]):
             raise UsageError(f"cannot run the original: {out[0]!r} not found or not executable")
         return out
+
+    def source(self):
+        """The text of the original's files: those its command names, except compiled programs."""
+        found = ""
+        for path in filter(os.path.isfile, self.original()):
+            with open(path, "rb") as f:
+                data = f.read(MOST_SOURCE)
+            if b"\0" not in data:
+                found += data.decode("utf-8", "replace")
+        return found
 
     def set_original(self, command):
         try:

@@ -245,7 +245,7 @@ class Check:
         self.project, self.seconds = project, seconds
         self.start = time.monotonic()
         self.end = self.start + seconds  # set again after the replay
-        self.varier = Varier([c for c in project.cases if not c["unstable"]], seed)
+        self.varier = Varier([c for c in project.cases if not c["unstable"]], seed, project.source())
         self.pair = Pair(project.original(), port_worker, port_cmd)
         self.failures = {}  # kind -> failure
         self.pending = {}  # kind -> smallest input seen, for failures still to be shrunk

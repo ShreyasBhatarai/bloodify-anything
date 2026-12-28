@@ -315,6 +315,50 @@ def test_vary_is_safe():
     assert any([v.next()["files"]["in.csv"] for _ in range(300)]), "an empty file must be varied too"
 
 
+SOURCE = r'''if (kind == "VIP10" && n > 144 || w >= 0.5f) { /* don't, N/A */ s = "N/A"; f = `it's`; x2 = 1_000_000; }
+open("/etc/passwd"); open("../up"); rm("C:\\Users"); run("--force", '-n', "~root", "data.db"); t = "a\tb"; y = 1e400;
+'''
+
+
+def test_literals():
+    numbers, strings = vary.literals(SOURCE)
+    assert {"143", "144", "145", "0.4", "0.5", "0.6", "999999", "1000000", "1000001"} <= set(numbers), numbers
+    assert not {"2", "10"} & set(numbers), "digits inside a name are not a number"
+    assert strings == ["VIP10", "N/A", "it's", "a\tb"], strings  # no paths, files or flags
+    many = vary.literals("".join(f'"w{i}" {i}\n' for i in range(100000)))
+    assert max(map(len, many)) <= 3 * vary.LITERALS, "a big source must not take over"
+    start = time.monotonic()
+    vary.literals("'\"`" * 50000 + "\\" * 300000 + "9" * 300000)
+    assert time.monotonic() - start < 5
+
+
+def test_source_values():
+    """Values from the source reach stdin and files. Its words never become arguments: they may be commands."""
+    case = make_case(["show", "7", "o.csv"], b"rice,3,abc\n", {"o.csv": b"rice,3,abc\n"})
+    case["expected"] = {"code": 0}
+    v, args, texts = vary.Varier([case], 1, SOURCE + '"purge" "nan" "-0x"'), set(), []
+    made = [v.next() for _ in range(3000)]
+    for c in made:
+        args.update(c["args"])
+        texts += [text(c["stdin"]), text(c["files"]["o.csv"])]
+    assert {"143", "144", "145"} <= args and not {"purge", "VIP10", "N/A", "--force", "-n", "-0x", "data.db"} & args, args
+    for word in ("VIP10", "N/A", "purge", "144"):
+        assert any(word in t for t in texts), word
+    for t in [*texts, *args]:
+        assert not vary.outside(t) and "Users" not in t and "data.db" not in t, t
+    v = vary.Varier([case], 1, SOURCE + '"purge" "nan" "-0x"')
+    assert [v.next() for _ in range(3000)] == made, "a seed must repeat"
+
+
+def test_source_files():
+    with project():
+        Project().save_config(original=["python3", "app.py"])
+        assert Project().source() == ORIGINAL
+        put("tool", "\x7fELF\0'x'", 0o755)
+        Project().save_config(original=["./tool", "app.py"])
+        assert Project().source() == ORIGINAL, "a compiled program is not source"
+
+
 def test_moved_and_slow_cases():
     """A moved project keeps its crash cases, and a long replay still leaves time for varied inputs."""
     slow = "import sys, time\ntime.sleep(0.3)\nprint(int(sys.stdin.read()) * 2)\n"

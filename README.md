@@ -128,7 +128,8 @@ flowchart LR
 2. `bloodify setup` makes Blood usable, directly or in Docker.
 3. `bloodify record` runs the original on real cases and stores its answers.
 4. The agent writes the port one part at a time and keeps notes, so a later session can continue.
-5. `bloodify check` repeats the recorded cases on the port, then varies them to look for differences.
+5. `bloodify check` repeats the recorded cases on the port, then varies them to look for differences. Some of the new
+   values are strings and numbers from your app's own source.
 6. `bloodify report` lists what matched, what failed, what was unstable and what was not covered.
 
 [docs/design.md](docs/design.md) explains the inside.
@@ -148,9 +149,9 @@ The agent runs these for you. You can also run them yourself from a clone, as `b
 ## Limits
 
 > [!WARNING]
-> Bloodify runs your app many times, directly on your computer, with inputs it makes up. Use it only on code you
-> trust. Do not use it on an app that deletes data, sends messages or takes payments unless you have a safe way to
-> run it.
+> Bloodify runs your app many times, directly on your computer, with inputs it makes up, some with words from the
+> app's own source. Use it only on code you trust. Do not use it on an app that deletes data, sends messages or
+> takes payments unless you have a safe way to run it.
 
 - **Command-line apps only.** Version 1 does not cover servers, GUIs or mobile apps.
 - **Blood is pre-alpha.** It promises no backwards compatibility before 1.0, so a port may need changes later.

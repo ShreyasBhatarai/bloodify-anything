@@ -1,10 +1,11 @@
-"""Seeded variations of recorded cases. Knows nothing about any app or file format.
+"""Seeded variations of recorded cases, with values taken from the original's source.
 
 Only stdin, file contents, and arguments that are neither paths nor flags change (docs/design.md).
 """
 import random
 import re
 import time
+from decimal import Decimal
 
 from .project import key, text, untext
 
@@ -23,6 +24,13 @@ DECIMALS = ["-0", "-0.0", "-0.00", "0.0", "+0.0", "-0.001", "-0.004", "0.005", "
 NOT_NUMBERS = ["", " ", "nan", "NaN", "-nan", "inf", "-Infinity", "--1", "1.2.3", "1,5", "0x10", "_1", "1__0", "x", " 3 "]
 WORDS = ["", " ", "a", "A", "ß", "SS", "Straße", "É", "é", "e\u0301", "İ", "ı", "ﬁ", "ς", "🙂", "👩‍👧", "चिया", "漢字", "\t",
          "\u00a0", "\u2028", "\x85", "\x1c", "\x7f", "\ufeff", "\\", '"', '""', "'", "null", "true", "0", "a b", "x" * 70]
+
+# A quoted string on one line, or a number that is not part of a name, as most languages write them.
+# A ' after two letters is an apostrophe, as in don't.
+LITERAL = re.compile(r""""((?:[^"\\\n]|\\.)*)"|(?<!\w\w)'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\\n]|\\.)*)`"""
+                     r"|(?<![\w.])(\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d\d?)?)[fFlLuUdD]{0,3}(?![\w.])")
+LITERALS = 1000  # strings, and numbers, kept from the source
+LONGEST = 30  # characters; longer strings are nearly always messages
 
 
 def is_number(s):
@@ -46,8 +54,26 @@ def outside(s):
     return set(OUTSIDE.findall(s))
 
 
+def literals(source):
+    """(numbers with their neighbours, strings) in a program's source. Strings that could be a path, a
+    file name or a flag are left out, and so are templates."""
+    numbers, strings = {}, {}
+    for *quoted, number in LITERAL.findall(source):
+        s = re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "r": "\r"}.get(m[1], m[1]), "".join(quoted))
+        number = number or s
+        if re.fullmatch(r"\d[\d_]*(\.\d+)?([eE][+-]?\d\d?)?", number, re.A) and len(number) <= LONGEST:
+            n = Decimal(number)
+            step = Decimal(1).scaleb(min(0, n.as_tuple().exponent))  # 1 in the last digit
+            if len(numbers) < 3 * LITERALS:
+                numbers.update(dict.fromkeys(format(x, "f") for x in (n - step, n, n + step)))
+        elif (0 < len(s) <= LONGEST and "{" not in s and len(strings) < LITERALS and not outside(s) and not is_flag(s)
+              and not is_path(s.replace("/", ""), ())):
+            strings[s] = None
+    return list(numbers), list(strings)
+
+
 class Varier:
-    def __init__(self, cases, seed):
+    def __init__(self, cases, seed, source=""):
         self.r = random.Random(seed)
         self.cases = cases
         texts = [t for c in cases for t in map(text, [c["stdin"], *c["files"].values()]) if t]
@@ -55,6 +81,8 @@ class Varier:
         words = {t for s in texts for t in tokens(s) if len(t) < 200}
         self.numbers = sorted(filter(is_number, words))
         self.words = sorted(w for w in words if w[0].isalpha() or (w[0] == '"' and len(w) > 2))
+        self.near, self.literals = literals(source)
+        self.lengths = [int(n) for n in self.near if n.isdigit() and 0 < int(n) <= 200]
         self.args = sorted({a for c in cases for a in self.free_args(c, values=True)})
         self.known = {p for t in texts + self.args for p in outside(t)}
         self.seen = {key(c) for c in cases}
@@ -97,10 +125,11 @@ class Varier:
         if free and (not sites or r.random() < 0.2):
             i = r.choice(free)
             old = case["args"][i]
-            if r.random() < 0.7:
+            if r.random() < (0.4 if self.near and is_number(old) else 0.7):
                 new = r.choice(self.args)
             else:
-                new = self.number(old) if is_number(old) else self.word(old)
+                # A word of the source could be a command that nobody chose to run, so it is not used here.
+                new = self.number(old) if is_number(old) else self.word(old, [])
             if self.safe_arg(new, old, case["files"]):
                 case["args"][i] = new
         elif sites:
@@ -115,6 +144,8 @@ class Varier:
 
     def number(self, old):
         r = self.r
+        if self.near and r.random() < 0.3:
+            return r.choice(["", "", "", "-"]) + r.choice(self.near)
         pick = r.random()
         if pick < 0.35:
             return r.choice(LIKELY)
@@ -130,8 +161,13 @@ class Varier:
         return r.choice(["-" + bare, "+" + bare, "0" + bare, bare + "0", bare + "5", bare[:-1] or "0",
                          bare[:-1] + r.choice("0123456789"), " " + old, old + " "])
 
-    def word(self, old):
+    def word(self, old, literals):
         r = self.r
+        if literals and r.random() < 0.3:
+            return r.choice(literals)
+        if self.lengths and old and r.random() < 0.05:  # as long as a limit in the source
+            n = r.choice(self.lengths)
+            return (old * n)[:n]
         pick = r.random()
         if pick < 0.35:
             return r.choice(WORDS)
@@ -146,9 +182,16 @@ class Varier:
         r = self.r
         if simple:
             parts = tokens(s)
-            spots = [i for i, t in enumerate(parts) if is_number(t)]
-            if spots:
-                parts[r.choice(spots)] = r.choice(LIKELY)
+            numbers = [i for i, t in enumerate(parts) if is_number(t)]
+            if (self.near or self.literals) and r.random() < 0.6:  # one value of the source, in any place
+                spots = numbers + [i for i, t in enumerate(parts) if t[0].isalpha()]
+                if spots:
+                    i = r.choice(spots)
+                    use_number = self.near and (not self.literals or r.random() < (0.7 if i in numbers else 0.1))
+                    parts[i] = r.choice(self.near if use_number else self.literals)
+                    return "".join(parts)
+            if numbers:
+                parts[r.choice(numbers)] = r.choice(LIKELY)
                 return "".join(parts)
         if not s:
             return "".join(r.choices(self.lines, k=r.randint(1, 3))) if self.lines else r.choice(WORDS + INTS)
@@ -173,11 +216,12 @@ class Varier:
         elif kind == "number":
             parts[i] = self.number(old)
         elif kind == "word" and old[0] == '"' and r.random() < 0.7:  # keep the quotes
-            parts[i] = '"' + self.word(old[1:-1]).replace('"', '""') + '"'
+            parts[i] = '"' + self.word(old[1:-1], self.literals).replace('"', '""') + '"'
         elif kind == "word":
-            parts[i] = self.word(old)
+            parts[i] = self.word(old, self.literals)
         else:
-            parts[i] = r.choice(["", old * 2, " " + old, old + " ", r.choice(parts), old + r.choice(WORDS)])
+            parts[i] = r.choice(["", old * 2, " " + old, old + " ", r.choice(parts), old + r.choice(WORDS),
+                                 old + r.choice(self.literals or WORDS)])
         return "".join(parts)
 
     def edit_lines(self, s):
@@ -194,7 +238,8 @@ class Varier:
         elif op == 2:
             lines[i], lines[j] = lines[j], lines[i]
         elif op == 3:
-            lines.insert(i, r.choice(self.lines or lines))
+            new = r.choice(self.lines or lines)
+            lines.insert(i, r.choice(self.literals) + "\n" if self.literals and r.random() < 0.5 else new)
         else:  # first half of one line with the second half of another
             a, b = tokens(lines[i]), tokens(r.choice(self.lines or lines))
             cut = r.randint(0, min(len(a), len(b)))

@@ -132,6 +132,8 @@ bloodify check --port port/out
 
 `check` replays all recorded cases, however long that takes, then varies them for 30 seconds, or for
 `--seconds N`. Keep huge inputs few: each one slows every check.
+Some varied inputs use strings and numbers from the files named in `--original`. Words found there are not tried as
+arguments, so record every command and every word an argument can be yourself.
 It saves each new mismatch as a small recorded case. For each mismatch:
 
 1. Find the cause in the original's code.

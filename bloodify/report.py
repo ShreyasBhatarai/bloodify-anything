@@ -62,7 +62,7 @@ def not_covered(check):
         out.append("messages on stderr: the original never wrote any")
     if len(check["shapes"]) == 1:
         out.append(f"other ways to call it: every case used the form `{ascii(check['shapes'][0])[1:-1]}`")
-    out.append("flags and options that no recorded case uses")
+    out.append("commands, flags and options that no recorded case uses")
     if n["crashed"]:
         out.append(f"stderr of {n['crashed']} input(s) that crashed the original or made it print its own source path")
     if n["unfinished"]:

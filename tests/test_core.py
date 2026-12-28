@@ -309,6 +309,10 @@ def test_vary_is_safe():
     flags_only = make_case(["-v"])
     flags_only["expected"] = {"code": 0}
     assert vary.Varier([flags_only], 1).next() is None
+    empty = make_case(["in.csv"], b"", {"in.csv": b""})
+    empty["expected"] = {"code": 0}
+    v = vary.Varier([empty], 1)
+    assert any([v.next()["files"]["in.csv"] for _ in range(300)]), "an empty file must be varied too"
 
 
 def test_moved_and_slow_cases():

@@ -194,9 +194,9 @@ class Varier:
         elif op == 2:
             lines[i], lines[j] = lines[j], lines[i]
         elif op == 3:
-            lines.insert(i, r.choice(self.lines))
+            lines.insert(i, r.choice(self.lines or lines))
         else:  # first half of one line with the second half of another
-            a, b = tokens(lines[i]), tokens(r.choice(self.lines))
+            a, b = tokens(lines[i]), tokens(r.choice(self.lines or lines))
             cut = r.randint(0, min(len(a), len(b)))
             lines[i] = "".join(a[:cut] + b[cut:])
         return "".join(lines)

@@ -17,6 +17,8 @@ namespace pyjson
 // - Not here: bytes as input, parse_float and the other hooks, allow_nan=False, default=.
 // Older Pythons: before 3.13 a comma before ] is "Expecting value" and one before } is "Expecting property name
 // enclosed in double quotes", both at the bracket. Before 3.11 most releases have no digit limit.
+// For text that ends right after a whole \uXXXX, 3.14.11 says "Unterminated string", as here, and 3.14.4 says "Invalid
+// \uXXXX escape".
 
 pub enum Value {
     Null
@@ -205,7 +207,7 @@ fn string(s: str, mut i: u64) -> str fails { Bad } {
 
 /// Four hex digits with something after them, which Python also asks for.
 fn hex4(s: str, at: u64) -> Option<u32> {
-    if at + 4 >= s.len() { return .None }
+    if at + 4 > s.len() { return .None }
     let n: u32 = 0
     for i in at..at + 4 {
         let c = s.byte(i).to_u32()

@@ -25,6 +25,8 @@ test "pyjson errors" {
     assert again("", Style {}) == "Expecting value: line 1 column 1 (char 0)"
     assert again("{\"é\":1,\n 2}", Style {}) == "Expecting property name enclosed in double quotes: line 2 column 2 (char 9)"
     assert again("[1,]", Style {}) == "Illegal trailing comma before end of array: line 1 column 3 (char 2)"
+    assert again(r#""\u1234"#, Style {}) == "Unterminated string starting at: line 1 column 1 (char 0)"
+    assert again(r#""\u123"#, Style {}) == "Invalid \\uXXXX escape: line 1 column 3 (char 2)"
     assert again("01", Style {}) == "Extra data: line 1 column 2 (char 1)"
     assert again(std.text.repeat("1", 4301), Style {}).starts_with("Exceeds the limit (4300 digits)")
     assert again(std.text.repeat("[", 20000), Style {}).starts_with("more than 1000 nested")

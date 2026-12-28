@@ -141,6 +141,10 @@ def python_json(request):
     except UnicodeEncodeError:
         return "surrogate"
     except ValueError as error:
+        # 3.14.4 calls a whole \uXXXX at the very end invalid. With a space after it, it says
+        # what 3.14.11 says without one.
+        if str(error).startswith("Invalid \\u") and error.pos == len(text) - 5 and re.search(r"\\u[0-9a-fA-F]{4}\Z", text):
+            return python_json([request[0], text + " ", *request[2:]])
         return "! %s" % error
     return "= " + out
 

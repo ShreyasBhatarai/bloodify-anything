@@ -8,7 +8,7 @@ import shlex
 import signal
 import sys
 
-from . import compare, report
+from . import compare, measure, report
 from .project import Project, UsageError, key, make_case, text
 
 
@@ -113,6 +113,12 @@ def check(a):
     project.save_config(port=port)
     sha = digest(path)
     result = compare.Check(project, worker, cmd, a.seconds, seed).run()
+    if report.clean(result):  # the speed of a wrong port means nothing
+        odd = {u["id"] for u in result["unstable"]}
+        cases = [c for c in project.cases if c["id"] not in odd]
+        cases = [c for c in cases if c["expected"]["code"] == 0] or cases  # errors often end a program early
+        result["speed"] = measure.speed(project.original(), worker, cmd, cases) if cases else None
+    result["size"] = measure.size(project, path)
     result.update(seed=seed, port_sha256=sha, cases=sorted(map(key, project.cases)))
     project.write("last-check.json", json.dumps(result, indent=1) + "\n")
     for f in result["failures"]:

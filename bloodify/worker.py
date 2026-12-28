@@ -2,7 +2,7 @@
 
 Protocol: docs/design.md. An extra key "truncated" is true when output passed CAP and the
 program was stopped. The first line may hold "jobs": how many cases run at once (default 1); answers
-keep the order of the cases. Anything that prevents a case from running ends the worker with a message.
+keep the order of the cases. "time" there adds "seconds", from start to end of the program, to each answer. Anything that prevents a case from running ends the worker with a message.
 """
 import base64
 import json
@@ -41,10 +41,11 @@ def kill_group(p):
 
 def execute(cmd, data, cwd, timeout):
     with STARTING:
+        start = time.monotonic()
         p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, start_new_session=True, bufsize=0)
         RUNNING.add(p)
-    end = time.monotonic() + timeout
+    end = start + timeout
     got = {p.stdout: bytearray(), p.stderr: bytearray()}
     reading, sent, timed_out, truncated = set(got), 0, False, False
     os.set_blocking(p.stdin.fileno(), False)
@@ -83,10 +84,11 @@ def execute(cmd, data, cwd, timeout):
     finally:
         kill_group(p)  # also ends children the program left behind
         p.wait()
+        seconds = time.monotonic() - start
         RUNNING.discard(p)
         for s in (p.stdin, p.stdout, p.stderr):
             s.close()
-    return p.returncode, bytes(got[p.stdout][:CAP]), bytes(got[p.stderr][:CAP]), timed_out, truncated
+    return p.returncode, bytes(got[p.stdout][:CAP]), bytes(got[p.stderr][:CAP]), timed_out, truncated, seconds
 
 
 def snapshot(root):
@@ -109,7 +111,7 @@ def snapshot(root):
     return found, big
 
 
-def run_case(cmd, timeout, case):
+def run_case(config, case):
     root = tempfile.mkdtemp(dir=HOME)
     try:
         before = {}
@@ -122,13 +124,13 @@ def run_case(cmd, timeout, case):
             before[rel] = base64.b64decode(data)
             with open(path, "wb") as f:
                 f.write(before[rel])
-        code, out, err, timed_out, truncated = execute(
-            [raw(a) for a in cmd + case["args"]], base64.b64decode(case["stdin"]), root, timeout)
+        code, out, err, timed_out, truncated, seconds = execute(
+            [raw(a) for a in config["cmd"] + case["args"]], base64.b64decode(case["stdin"]), root, config["timeout"])
         after, big = snapshot(root)
         changed = {k: b64(v) for k, v in after.items() if before.get(k) != v}
         changed.update({k: None for k in before if k not in after})
         return {"id": case["id"], "code": code, "out": b64(out), "err": b64(err), "files": changed,
-                "timeout": timed_out, "truncated": truncated or big}
+                "timeout": timed_out, "truncated": truncated or big, **({"seconds": round(seconds, 6)} if config.get("time") else {})}
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -171,7 +173,7 @@ def main():
     printer.start()
     with ThreadPoolExecutor(config.get("jobs", 1)) as pool:
         for line in iter(sys.stdin.buffer.readline, b""):
-            waiting.put(pool.submit(lambda x: run_case(config["cmd"], config["timeout"], json.loads(x)), line))
+            waiting.put(pool.submit(lambda x: run_case(config, json.loads(x)), line))
         waiting.put(None)
         printer.join()
     leave(0)

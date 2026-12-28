@@ -158,6 +158,7 @@ check again first. Then tell the user, in this order:
 - every known gap, failing case and unstable case, and what no case covers
 - bugs of the original that you copied
 - where the port is, and how to build and run it
+- speed and size, in the report's own words. If it says the times cannot be compared, claim nothing about speed
 
 Passing is evidence, not proof: say "matched on N cases", never "identical" or "fully verified". If part of
 the app is not ported, say so first. Do not delete the original or change how it is installed unless asked.

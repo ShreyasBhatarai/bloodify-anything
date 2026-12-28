@@ -10,7 +10,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from bloodify import cli, compare, vary  # noqa: E402
+from bloodify import cli, compare, measure, vary  # noqa: E402
 from bloodify.project import Project, b64, make_case, text  # noqa: E402
 
 ORIGINAL = '''import sys
@@ -132,6 +132,28 @@ def test_identical():
         assert code == 0 and "Not covered" in out and "no case has any" in out, out
         for claim in ("identical", "proven", "correct"):
             assert claim not in out.lower(), claim
+
+
+def test_speed_and_size():
+    with project():
+        record_two()
+        port("import time\ntime.sleep(0.2)\n" + ORIGINAL)
+        assert run("check", "--port", "port", "--seconds", "0")[0] == 0
+        code, out = run("report")
+        s, z = last()["speed"], last()["size"]
+        assert len(s["original"]) == len(s["port"]) >= measure.LEAST and min(s["port"]) > 0.2, s
+        assert z == {"original": len(ORIGINAL), "port": os.path.getsize("port")}, z
+        assert "The port was slower" in out and "one at a time" in out and "speed on other inputs" in out, out
+        port("print(1)\n")
+        assert run("check", "--port", "port", "--seconds", "0")[0] == 1
+        out = run("report")[1]
+        assert "Time per run" not in out and "- speed\n" in out and "Size: the port" in out, out
+    runs = [0.050, 0.052, 0.054, 0.056, 0.060]
+    assert "noise" in measure.verdict(runs, [x - 0.002 for x in runs])
+    assert measure.verdict(runs, [x / 10 for x in runs]) == "The port was quicker."
+    far = {"speed": {"original": runs, "port": [0.001] * 5, "cases": 2, "machine": "Mac", "docker": True}}
+    said = "\n".join(measure.describe(far))
+    assert "cannot be compared" in said and "quicker" not in said, said
 
 
 def test_unstable():

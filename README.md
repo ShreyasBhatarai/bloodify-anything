@@ -130,7 +130,8 @@ flowchart LR
 4. The agent writes the port one part at a time and keeps notes, so a later session can continue.
 5. `bloodify check` repeats the recorded cases on the port, then varies them to look for differences. Some of the new
    values are strings and numbers from your app's own source.
-6. `bloodify report` lists what matched, what failed, what was unstable and what was not covered.
+6. `bloodify report` lists what matched, what failed, what was unstable and what was not covered. If nothing
+   failed, it also gives the time per run of both programs, and their size.
 
 [docs/design.md](docs/design.md) explains the inside.
 

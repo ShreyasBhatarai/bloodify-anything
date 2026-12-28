@@ -15,6 +15,7 @@ Python 3.9+ standard library only. Every file under 500 lines.
 | `bloodify/worker.py` | Runs one program on many cases; also used inside the container |
 | `bloodify/vary.py` | Makes varied inputs and shrinks the failing ones |
 | `bloodify/compare.py`, `report.py` | Finds differences, and writes them down |
+| `bloodify/measure.py` | Speed and size of both programs |
 | `bloodify/toolchain.py`, `loader.py`, `Dockerfile` | Installs and runs Blood, directly or in Docker |
 | `tests/` | Plain Python tests, no framework |
 
@@ -40,7 +41,8 @@ Python 3.9+ standard library only. Every file under 500 lines.
 the container. stdin: first line `{"cmd":[argv],"timeout":10,"jobs":2}`, then one case per line
 `{"id":str,"args":[str],"stdin":b64,"files":{relpath:b64}}`. stdout: one line per case, in order, flushed:
 `{"id","code":int,"out":b64,"err":b64,"files":{relpath:b64 of files created or changed; null if deleted},"timeout":bool,"truncated":bool}`.
-`truncated` means the program was stopped because it printed too much.
+`truncated` means the program was stopped because it printed too much. With `"time":true` in the first line each
+answer also has `seconds`, from the start to the end of the program.
 Each case runs in its own new temporary folder holding only `files`. Reject absolute and `..` paths.
 
 `toolchain.py` exposes exactly:
@@ -68,6 +70,14 @@ further from inputs that took a new one. It found 202 where the source values al
 against 248 at 1,200. But it needs one more run of the original for each input (82 ms, where the original
 takes 53 ms), and in the time of 500 inputs with it, about 1,200 can be tried without. It did help with a mistake
 that needs two steps, so it may be worth another look for large programs, which were not measured.
+
+## Speed and size
+After a check without mismatches, both programs run recorded cases that exit with 0 (if there are none, the
+others), one at a time and in turns, up to 20 times each. No new run starts after 10 seconds, and fewer than 5
+runs give no result. The report shows the medians and calls one program quicker only if the middle halves of the
+two sets of runs do not touch. In Docker it never does, because the original runs on the host and the port in a
+container. The size is that of the port and of the original's files that its command names; what either needs to
+run is not counted.
 
 ## Safety
 Varied inputs change only stdin, file contents and arguments that are neither paths nor flags. Never invent absolute paths.

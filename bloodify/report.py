@@ -1,8 +1,9 @@
 """Turns the last check into text that says what was compared, and what was not."""
 from .compare import FIELDS, differing_text, first_difference, quote_both
+from .measure import describe
 from .project import text
 
-ALWAYS = ["input that is not valid UTF-8, unless a recorded case has it", "speed and memory use",
+ALWAYS = ["input that is not valid UTF-8, unless a recorded case has it", "memory use",
           "file permissions and empty folders", "environment variables, the clock, the network and terminals"]
 
 
@@ -63,6 +64,7 @@ def not_covered(check):
     if len(check["shapes"]) == 1:
         out.append(f"other ways to call it: every case used the form `{ascii(check['shapes'][0])[1:-1]}`")
     out.append("commands, flags and options that no recorded case uses")
+    out.append("speed on other inputs than the recorded cases" if check.get("speed") else "speed")
     if n["crashed"]:
         out.append(f"stderr of {n['crashed']} input(s) that crashed the original or made it print its own source path")
     if n["unfinished"]:
@@ -98,5 +100,7 @@ def render(check, warnings=()):
         if check["counts"]["varied_unstable"]:
             lines.append(f"- {check['counts']['varied_unstable']} varied input(s): the original gave two different answers")
         lines.append("")
+    if describe(check):
+        lines += ["## Speed and size", "", *describe(check), ""]
     lines += ["## Not covered", "", *[f"- {x}" for x in not_covered(check)]]
     return "\n".join(lines) + "\n"

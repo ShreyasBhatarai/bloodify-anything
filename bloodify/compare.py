@@ -33,9 +33,9 @@ class WorkerError(Exception):
 
 
 class Side:
-    """One worker process that runs one program, JOBS cases at a time."""
+    """One worker process that runs one program, `jobs` cases at a time."""
 
-    def __init__(self, name, argv, cmd, timeout=TIMEOUT):
+    def __init__(self, name, argv, cmd, timeout=TIMEOUT, jobs=JOBS, **more):
         self.name, self.timeout, self.extra, self.hung = name, timeout, START, False
         self.container = None
         if argv[:2] == ["docker", "run"]:  # a name of our own, to be able to remove exactly this one
@@ -46,7 +46,7 @@ class Side:
             self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         except OSError as e:
             raise WorkerError(f"cannot start the worker for the {name}: {e}")
-        self.first = json.dumps({"cmd": cmd, "timeout": timeout, "jobs": JOBS}) + "\n"
+        self.first = json.dumps({"cmd": cmd, "timeout": timeout, "jobs": jobs, **more}) + "\n"
 
     def stop(self):
         """End the worker now, even if it hangs, and its container."""

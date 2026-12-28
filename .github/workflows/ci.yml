@@ -1,0 +1,46 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python3 tests/test_core.py
+      - run: python3 tests/test_toolchain.py
+  example:
+    name: Build and check the example port
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: echo "$PWD/bin" >> "$GITHUB_PATH"
+      - run: bloodify setup
+      - run: python3 tests/test_toolchain.py
+      - name: Build the port and compare it with the original
+        working-directory: examples/stock
+        run: |
+          (cd port && bloodify blood -- test && bloodify blood -- build -o out)
+          bloodify record --original "python3 stock.py" --inputs cases.jsonl
+          bloodify check --port port/out
+          bloodify report

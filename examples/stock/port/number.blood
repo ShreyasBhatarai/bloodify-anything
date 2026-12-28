@@ -1,0 +1,156 @@
+namespace stock.number
+
+/// A finite decimal, digits * 10^exp. `digits` has no leading zeros, and zero is "0".
+pub struct Dec { neg: bool, digits: str, exp: i64 }
+
+pub enum BadPrice { NotANumber, NotAllowed }
+/// The original dies with a traceback here: Decimal overflow, or more than 28 digits.
+pub enum TooLarge { TooLarge }
+
+/// Python's int(): `_` only between digits, at most 4300 digits. `s` is already stripped.
+pub fn parse_int(s: str) -> Option<std.bigint.BigInt> {
+    let t = stock.unicode.ascii_digits(s)
+    let digits = ""
+    let last: u32 = 95
+    let i: u64 = 0
+    for c: u32 in t.chars() {
+        if i == 0 && (c == 43 || c == 45) { i += 1; continue }
+        i += 1
+        if c == 95 {
+            if last == 95 { return .None }
+        } else if c >= 48 && c <= 57 {
+            digits.push_scalar(c)
+        } else {
+            return .None
+        }
+        last = c
+    }
+    if last == 95 || digits.len() > 4300 { return .None }
+    let n = big(digits)
+    .Some(if t.starts_with("-") { n.neg() } else { n })
+}
+
+/// Python's Decimal(s), and then the original's check that it is finite and not below zero.
+pub fn parse_price(s: str) -> Dec fails { BadPrice } {
+    let t = std.text.ascii_lower_str(stock.unicode.ascii_digits(s).replace("_", ""))
+    let neg = t.starts_with("-")
+    let at: u64 = if neg || t.starts_with("+") { 1 } else { 0 }
+    let body = t[at..t.len()].clone()
+    if is_special(body) { fail BadPrice.NotAllowed }
+    let b = std.bytes.of_str(body)
+    let digits = ""
+    let exp: i64 = 0
+    let i: u64 = 0
+    let dot = false
+    while i < b.len() && (is_digit(b[i]) || (b[i] == 46 && !dot)) {
+        if b[i] == 46 { dot = true } else {
+            digits.push_scalar(b[i].to_u32())
+            if dot { exp -= 1 }
+        }
+        i += 1
+    }
+    if digits.is_empty() { fail BadPrice.NotANumber }
+    if i < b.len() {
+        if b[i] != 101 { fail BadPrice.NotANumber }
+        i += 1
+        let down = i < b.len() && b[i] == 45
+        if down || (i < b.len() && b[i] == 43) { i += 1 }
+        if i == b.len() { fail BadPrice.NotANumber }
+        let e: i64 = 0
+        while i < b.len() {
+            if !is_digit(b[i]) { fail BadPrice.NotANumber }
+            // Far outside the limits below, so the exact value no longer matters.
+            e = if e > 300000000000000000 { 3000000000000000000 } else { e * 10 + (b[i] - 48).to_i64() }
+            i += 1
+        }
+        exp += if down { -e } else { e }
+    }
+    let d = Dec { neg, digits: no_leading_zeros(digits), exp }
+    // The limits of Python's C decimal module on a 64-bit computer.
+    if adjusted(d) > 999999999999999999 || exp < -1999999999999999997 { fail BadPrice.NotANumber }
+    if neg && d.digits != "0" { fail BadPrice.NotAllowed }
+    d
+}
+
+/// Infinity or NaN, without its sign, in lower case.
+fn is_special(s: str) -> bool {
+    if s == "inf" || s == "infinity" { return true }
+    let t = if s.starts_with("s") { s[1..s.len()].clone() } else { s.clone() }
+    if !t.starts_with("nan") { return false }
+    for b in std.bytes.of_str(t[3..t.len()]) { if !is_digit(b) { return false } }
+    true
+}
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn big(digits: str) -> std.bigint.BigInt {
+    // BigInt.parse would read "0x1" as hexadecimal, so only plain digits may reach it.
+    try { std.bigint.BigInt.parse(digits)? } catch { std.Malformed { .. } => std.bigint.BigInt.zero() }
+}
+
+fn no_leading_zeros(s: str) -> str {
+    let i: u64 = 0
+    while i + 1 < s.len() && s.byte(i) == 48 { i += 1 }
+    s[i..s.len()].clone()
+}
+
+fn plus_one(digits: str) -> str { big(digits).add(std.bigint.BigInt.one()).to_str() }
+
+/// The power of ten of the first digit.
+fn adjusted(d: Dec) -> i64 { d.digits.len().to_i64() + d.exp - 1 }
+
+/// Decimal arithmetic keeps 28 digits and rounds halves to even.
+fn round28(d: Dec) -> Dec {
+    let n = d.digits.len()
+    if n <= 28 { return d.clone() }
+    let head = d.digits[0..28].clone()
+    let tail = d.digits[28..n].clone()
+    let half = "5${std.text.repeat("0", n - 29)}"
+    let odd = head.byte(27) % 2 == 1
+    if tail > half || (tail == half && odd) { head = plus_one(head) }
+    Dec { neg: d.neg, digits: head, exp: d.exp + (n - 28).to_i64() }
+}
+
+pub fn times(d: Dec, n: std.bigint.BigInt) -> Dec fails { TooLarge } {
+    let neg = d.neg != n.is_neg()
+    if d.digits == "0" || n.is_zero() { return Dec { neg, digits: "0", exp: 0 } }
+    let r = round28(Dec { neg, digits: big(d.digits).mul(n.abs()).to_str(), exp: d.exp })
+    if adjusted(r) > 999999 { fail TooLarge.TooLarge }
+    r
+}
+
+/// a + b, for values that are not below zero and have at most 28 digits.
+pub fn plus(a: Dec, b: Dec) -> Dec {
+    if a.digits == "0" { return b.clone() }
+    if b.digits == "0" { return a.clone() }
+    if adjusted(a) < adjusted(b) { return plus(b, a) }
+    // Too small to change the 28 digits of a.
+    if adjusted(b) + 30 < adjusted(a) { return a.clone() }
+    let exp = if a.exp < b.exp { a.exp } else { b.exp }
+    let sum = big(shifted(a, exp)).add(big(shifted(b, exp)))
+    round28(Dec { neg: false, digits: sum.to_str(), exp })
+}
+
+fn shifted(d: Dec, exp: i64) -> str { "${d.digits}${std.text.repeat("0", (d.exp - exp).to_u64())}" }
+
+/// Two places, halves away from zero. The sign stays on a result of zero, as in Python.
+pub fn money(d: Dec) -> str fails { TooLarge } {
+    let n = d.digits.len().to_i64()
+    let cents = "0"
+    if d.digits != "0" {
+        if adjusted(d) > 25 { fail TooLarge.TooLarge }
+        let keep = n + d.exp + 2
+        if d.exp >= -2 {
+            cents = shifted(d, -2)
+        } else if keep >= 0 {
+            let k = keep.to_u64()
+            if k > 0 { cents = d.digits[0..k].clone() }
+            if d.digits.byte(k) >= 53 { cents = plus_one(cents) }
+        }
+    }
+    if cents.len() > 28 { fail TooLarge.TooLarge }
+    while cents.len() < 3 { cents = "0$cents" }
+    let sign = if d.neg { "-" } else { "" }
+    let point = cents.len() - 2
+    "$sign${cents[0..point]}.${cents[point..cents.len()]}"
+}

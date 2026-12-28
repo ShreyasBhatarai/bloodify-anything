@@ -1,0 +1,48 @@
+namespace stock.rows
+
+fn show(text: str) -> str {
+    let t = parse(text, true)
+    std.text.join([std.text.join(r, "|") for r in t.rows], ";")
+}
+
+test "quotes" {
+    assert show("a,\"x, \"\"q\"\" y\"\n") == "a|x, \"q\" y"
+    assert show("b\"q\"z,\"ab\"cd\"e,f\"") == "b\"q\"z|abcd\"e|f\""
+    assert show(" \"a\",\"\"\n") == " \"a\"|"
+}
+
+test "line endings" {
+    assert show("a\r\nb\rc\n\nd") == "a;b;c;;d"
+    assert show("\"a\r\nb\rc\nd\",e\r\n") == "a\r\nb\rc\nd|e"
+    assert show("a,\r\r\n") == "a|;"
+    assert parse("", true).rows.len() == 0
+}
+
+test "open quote at the end" {
+    assert show("a,\"2\n\n") == "a|2\n\n"
+    assert show("a\n\"") == "a;"
+    assert parse("a\n\"", true).rows.len() == 2
+}
+
+test "field limit" {
+    assert parse(std.text.repeat("é", 131072), true).broken is .None
+    assert parse(std.text.repeat("é", 131073), true).broken is .Some(_)
+}
+
+test "bad UTF-8 stops after the blocks before it" {
+    let line = std.bytes.of_str("abcdefg\n")
+    let b: Vec<u8> = []
+    for _i in 0..1025 { for x in line { b.push(x) } }
+    b.push(0xff)
+    assert decode(b.view_of(), false).rows.len() == 1024 && decode(b.view_of(), false).broken is .Some(_)
+    let cut: Vec<u8> = [97, 10, 0xe2, 0x82]
+    assert decode(cut.view_of(), false).rows.len() == 1
+    assert decode(std.bytes.of_str("a\rb").view_of(), true).rows.len() == 2
+}
+
+test "a lone CR on stdin" {
+    let t = parse("a\r\r\nb\r\n\"c\r\nd\re\"\nf\rg\n", false)
+    assert t.rows.len() == 3 && t.rows[2][0] == "c\r\nd\re"
+    assert t.broken is .Some(_)
+    assert parse("a\r", false).broken is .None && parse("\r\r\n", false).rows[0].is_empty()
+}

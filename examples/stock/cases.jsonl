@@ -1,0 +1,13 @@
+{"args": ["report", "mixed.csv"], "stdin": "", "files": {"mixed.csv": "A1,Rice,10,55.125\nB2,\"Oil, mustard\",0,210\nC3,चिया,3,99.995\nA1,Rice,5,60.005\nD4,apple,-2,10\n"}}
+{"args": ["report", "-"], "stdin": "A1,Rice,2,1.5\n", "files": {}}
+{"args": ["report", "zero.csv"], "stdin": "", "files": {"zero.csv": "A1,Rice,5,-0\n"}}
+{"args": ["report", "empty.csv"], "stdin": "", "files": {"empty.csv": ""}}
+{"args": ["json", "mixed.csv"], "stdin": "", "files": {"mixed.csv": "A1,Rice,10,55.125\nB2,\"Oil, mustard\",0,210\nC3,चिया,3,99.995\nA1,Rice,5,60.005\nD4,apple,-2,10\n"}}
+{"args": ["json", "-"], "stdin": "A1,Rice,2,1.5\n", "files": {}}
+{"args": ["json", "zero.csv"], "stdin": "", "files": {"zero.csv": "A1,Rice,5,-0\n"}}
+{"args": ["json", "empty.csv"], "stdin": "", "files": {"empty.csv": ""}}
+{"args": [], "stdin": "", "files": {}}
+{"args": ["bogus", "x"], "stdin": "", "files": {}}
+{"args": ["report", "missing.csv"], "stdin": "", "files": {}}
+{"args": ["report", "bad.csv"], "stdin": "", "files": {"bad.csv": "A1,Rice,2\n"}}
+{"args": ["report", "bad.csv"], "stdin": "", "files": {"bad.csv": "A1,Rice,x,1\n"}}

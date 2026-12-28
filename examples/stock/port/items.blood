@@ -1,0 +1,95 @@
+namespace stock.items
+
+pub struct Item { sku: str, name: str, qty: std.bigint.BigInt, price: stock.number.Dec }
+
+/// Bad is the original's own message. Crash is where the original dies with a traceback.
+pub enum Stop { Bad { why: str }, Crash { why: str } }
+
+pub fn load(t: stock.rows.Table) -> Vec<Item> fails { Stop } {
+    let items: Vec<Item> = []
+    let at: Map<str, u64> = Map.new()
+    let n: u64 = 0
+    for row in t.rows {
+        n += 1
+        if row.is_empty() { continue }
+        if row.len() != 4 { fail Stop.Bad { why: "line $n: expected 4 fields, got ${row.len()}" } }
+        let sku = stock.unicode.strip(row[0])
+        let name = stock.unicode.strip(row[1])
+        let .Some(qty) = stock.number.parse_int(stock.unicode.strip(row[2])) else {
+            fail Stop.Bad { why: "line $n: bad number" }
+        }
+        let price = try { stock.number.parse_price(stock.unicode.strip(row[3]))? } catch {
+            stock.number.BadPrice.NotANumber => fail Stop.Bad { why: "line $n: bad number" },
+            stock.number.BadPrice.NotAllowed => fail Stop.Bad { why: "line $n: bad price" },
+        }
+        if at.lookup(sku) is .Some(i) {
+            items[i].qty = items[i].qty.add(qty)
+            items[i].price = price
+        } else {
+            at.insert(sku.clone(), items.len())
+            items.push(Item { sku, name, qty, price })
+        }
+    }
+    if t.broken is .Some(why) { fail Stop.Crash { why: why.clone() } }
+    items
+}
+
+fn in_stock(i: Item) -> bool { i.qty.is_pos() }
+
+fn qty_text(i: Item) -> str fails { Stop } {
+    let s = i.qty.abs().to_str()
+    if s.len() > 4300 { fail Stop.Crash { why: "quantity too large" } }
+    i.qty.to_str()
+}
+
+fn amount(i: Item) -> stock.number.Dec fails { Stop } {
+    try { stock.number.times(i.price, i.qty)? } catch {
+        stock.number.TooLarge.TooLarge => fail Stop.Crash { why: "amount too large" },
+    }
+}
+
+fn money(d: stock.number.Dec) -> str fails { Stop } {
+    try { stock.number.money(d)? } catch {
+        stock.number.TooLarge.TooLarge => fail Stop.Crash { why: "amount too large" },
+    }
+}
+
+fn pad(s: str, width: u64) -> str {
+    let n = stock.unicode.char_count(s)
+    if n < width { std.text.repeat(" ", width - n) } else { "" }
+}
+
+struct Keyed { key: str, item: Item }
+
+fn before(a: Keyed, b: Keyed) -> Ordering {
+    if in_stock(a.item) != in_stock(b.item) { return if in_stock(a.item) { .Less } else { .Greater } }
+    if a.key != b.key { return a.key.cmp(b.key) }
+    a.item.sku.cmp(b.item.sku)
+}
+
+pub fn report(items: Vec<Item>) -> str fails { Stop } {
+    let folds = stock.unicode.folds()
+    let sorted = [Keyed { key: stock.unicode.casefold(folds, i.name), item: i.clone() } for i in items]
+    sorted.sort_by({ (a: Keyed, b: Keyed) -> Ordering => before(a, b) })
+    let out = ""
+    let total = stock.number.Dec { neg: false, digits: "0", exp: 0 }
+    for k in sorted {
+        let i = k.item
+        let qty = qty_text(i)?
+        let value = amount(i)?
+        let text = money(value)?
+        out.push("${i.sku}${pad(i.sku, 8)}${i.name}${pad(i.name, 16)}${pad(qty, 6)}$qty${pad(text, 12)}$text\n")
+        if in_stock(i) { total = stock.number.plus(total, stock.number.Dec { neg: false, ..value }) }
+    }
+    "${out}TOTAL ${money(total)?}\n"
+}
+
+pub fn as_json(items: Vec<Item>) -> str fails { Stop } {
+    let rows: Vec<str> = []
+    for i in items {
+        let name = std.json.encode(i.name)
+        let sku = std.json.encode(i.sku)
+        rows.push("{\"name\": $name, \"price\": \"${money(i.price)?}\", \"qty\": ${qty_text(i)?}, \"sku\": $sku}")
+    }
+    "[${std.text.join(rows, ", ")}]\n"
+}

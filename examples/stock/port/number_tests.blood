@@ -1,0 +1,52 @@
+namespace stock.number
+
+fn int(s: str) -> str { if parse_int(s) is .Some(n) { n.to_str() } else { "bad" } }
+
+fn price(s: str) -> str {
+    try { money(parse_price(s)?)? } catch {
+        BadPrice.NotANumber => "bad number",
+        BadPrice.NotAllowed => "bad price",
+        TooLarge.TooLarge => "too large",
+    }
+}
+
+fn product(s: str, n: i64) -> str {
+    try { money(times(parse_price(s)?, std.bigint.BigInt.from_i64(n))?)? } catch {
+        BadPrice.NotANumber => "bad number",
+        BadPrice.NotAllowed => "bad price",
+        TooLarge.TooLarge => "too large",
+    }
+}
+
+test "parses whole numbers" {
+    assert int("+5") == "5" && int("-0") == "0" && int("1_000") == "1000" && int("-٣٤") == "-34"
+    for s in ["", "+", "_1", "1_", "1__0", "-_1", "- 5", "1.0", "0x1", "²"] { assert int(s) == "bad" }
+    assert int(std.text.repeat("0", 4300)) == "0" && int(std.text.repeat("0", 4301)) == "bad"
+}
+
+test "parses prices" {
+    assert price("0.005") == "0.01" && price("2.675") == "2.68" && price("0.00499999") == "0.00"
+    assert price("5.") == "5.00" && price(".5") == "0.50" && price("_1__0_._5_e_1_") == "105.00"
+    assert price("1E-3") == "0.00" && price("1e+2") == "100.00" && price("-0") == "-0.00"
+    for s in ["", ".", "1e", "1e+", "e5", "1e5.", "1.2.3", "1 2", "0x1", "nan1x", "--1", "infinit"] {
+        assert price(s) == "bad number"
+    }
+    for s in ["nan", "-NaN12", "sNaN", "Infinity", "-inf", "-1", "-1e-99"] { assert price(s) == "bad price" }
+}
+
+test "limits" {
+    assert price("99999999999999999999999999.99") == "99999999999999999999999999.99"
+    assert price("99999999999999999999999999.995") == "too large"
+    assert price("1e999999999999999999") == "too large" && price("1e1000000000000000000") == "bad number"
+    assert price("1e-1999999999999999997") == "0.00" && price("1e-1999999999999999998") == "bad number"
+}
+
+test "products and sums" {
+    assert product("60.005", 15) == "900.08" && product("0", -3) == "-0.00" && product("0.001", -1) == "-0.00"
+    assert product("1e2000000", 0) == "0.00" && product("1e2000000", 1) == "too large"
+    // 28 digits, halves to even, before the two places.
+    assert product("1.0049999999999999999999999999999", 1) == "1.01"
+    let a = Dec { neg: false, digits: "3333333333333333333333333333", exp: -2 }
+    assert plus(a, Dec { neg: false, digits: "5", exp: -3 }).digits == "3333333333333333333333333334"
+    assert plus(Dec { neg: false, digits: "1", exp: -900 }, a).digits == a.digits
+}

@@ -1,0 +1,29 @@
+namespace stock.items
+
+fn run(text: str, json: bool) -> str {
+    try {
+        let items = load(stock.rows.parse(text, true))?
+        if json { as_json(items)? } else { report(items)? }
+    } catch {
+        Stop.Bad { why } => why,
+        Stop.Crash { why } => "crash: $why",
+    }
+}
+
+test "report layout" {
+    assert run("A1,Rice,10,55.125\nB2,\"Oil, x\",0,210\nC3,चिया,3,99.995\nA1,Other,5,60.005\nD4,apple,-2,10\n", false) ==
+        "A1      Rice                15      900.08\nC3      चिया                 3      299.99\nD4      apple               -2      -20.00\nB2      Oil, x               0        0.00\nTOTAL 1200.06\n"
+    assert run("", false) == "TOTAL 0.00\n"
+}
+
+test "json text" {
+    assert run("a,\"q\"\"\t\u{1f}\u{7f}é\",1,2", true) ==
+        "[{\"name\": \"q\\\"\\t\\u001f\u{7f}é\", \"price\": \"2.00\", \"qty\": 1, \"sku\": \"a\"}]\n"
+    assert run("\n\n", true) == "[]\n"
+}
+
+test "bad lines" {
+    assert run("a,b,1,2\n\nx,y\n", true) == "line 3: expected 4 fields, got 2"
+    assert run("a,b,1,x\n", true) == "line 1: bad number" && run("a,b,1,-1\n", true) == "line 1: bad price"
+    assert run("a,b,1,1e30\n", true) == "crash: amount too large"
+}

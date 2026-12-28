@@ -1,0 +1,20 @@
+namespace stock.unicode
+
+test "strip knows Python's spaces" {
+    assert strip("\u{a0}\u{1c} a  b\u{3000}\n") == "a  b"
+    assert strip("\u{feff}a\u{200b}") == "\u{feff}a\u{200b}"
+    assert strip(" \t").is_empty()
+}
+
+test "digits of other scripts" {
+    assert ascii_digits("٣.५-𝟗²") == "3.5-9²"
+}
+
+test "folds case like Python" {
+    let f = folds()
+    assert casefold(f, "Straße") == "strasse"
+    assert casefold(f, "ΣΑς") == "σασ"
+    assert casefold(f, "İ") == "i\u{307}"
+    assert casefold(f, "ꭰᏸ") == "ᎠᏰ"
+    assert casefold(f, "ĀāĹ𐐀Kı") == "āāĺ𐐨kı"
+}

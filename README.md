@@ -149,7 +149,7 @@ The agent runs these for you. You can also run them yourself from a clone, as `b
 - **Some output cannot be checked.** If the original answers differently on each run, because of time or
   randomness, those cases are reported and never counted.
 - **In Docker, the port is a Linux program,** and Blood packages cannot be downloaded yet.
-- **Not tested yet:** Apple Silicon.
+- **Tested on** Linux x86-64, Apple Silicon, and an Intel Mac with Docker. Linux on ARM has not been tried.
 
 ## Problems
 

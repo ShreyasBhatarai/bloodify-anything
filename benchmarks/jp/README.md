@@ -21,18 +21,20 @@ goal. Both ports then got the same tests, which neither agent had seen.
 A test compares the exit code, stdout, stderr and files with the original, byte for byte. Where the original crashes with a
 Python traceback, the text on stderr is not compared, only that there is some.
 
-The two ports differ in speed. Median time, start-up included, in a Linux container on a busy 2-core Intel Mac:
+The two ports differ in speed. Median time, start-up included, on a GitHub Actions Linux machine
+([the run](https://github.com/ShreyasBhatarai/bloodify-anything/actions/runs/52410189794)):
 
 | Input | Python original | Bloodify Anything's port | blood-anything's port |
 |---|---|---|---|
-| Tiny JSON | 80 ms | 4 ms | 6 ms |
-| 4 MB, `length(people)` | 183 ms | 131 ms | 325 ms |
-| 4 MB, filter | 395 ms | 146 ms | 353 ms |
-| 4 MB, sort | 275 ms | 179 ms | 512 ms |
-| 4 MB, print everything | 335 ms | 225 ms | 446 ms |
+| Tiny JSON | 43 ms | 1 ms | 1 ms |
+| 4 MB, `length(people)` | 107 ms | 103 ms | 215 ms |
+| 4 MB, filter | 174 ms | 116 ms | 233 ms |
+| 4 MB, sort | 148 ms | 132 ms | 337 ms |
+| 4 MB, print everything | 174 ms | 193 ms | 271 ms |
 
-The times moved by up to half between runs, but the order of the two ports on the 4 MB inputs stayed the same in every
-run. Both ports use more memory than Python there: about 115 to 180 MB and 185 to 270 MB, against 40 to 60 MB.
+Both ports start much faster than Python. On a large file most of that advantage is gone: Bloodify's port is about as fast as
+Python, a little slower when it prints everything, and the other port is slower than Python. Both use more memory there: about
+110 to 180 MB and 185 to 270 MB, against 40 to 60 MB. On a busy Intel Mac the two ports came out in the same order.
 
 ## Read this before you quote it
 

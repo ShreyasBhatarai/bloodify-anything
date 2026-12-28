@@ -183,6 +183,9 @@ test "escapes" {
   counts them. List them as a known gap.
 - **Library messages.** Text from `argparse`, `json` or the system ("No such file or directory") is part of
   the output. `argparse` changes its wording between versions, and wraps help to the terminal's width.
+- **Input that is not UTF-8.** Python on Linux reads such bytes from stdin without an error when the locale is `C.UTF-8` or
+  not set, as in most containers, and raises `UnicodeDecodeError` when it is `en_US.UTF-8`, as on a Mac. An original that
+  was recorded on a Mac shows only the error. Decide which one the port must follow, and note it.
 - **stdout and stderr.** Check which one each message uses, and whether some output appears before the error.
 - **The last newline.** `print` and `console.log` add one. `write_out` does not.
 

@@ -1,0 +1,137 @@
+{
+  "about": "Recorded output of two real programs, each given the same line on standard input. Nothing here was edited by hand except the notes.",
+  "recorded": "2026-12-29",
+  "original": {
+    "command": "python3 stock.py json -",
+    "ran_on": "Python 3.14.4, macOS",
+    "sha256": "8afe44e3492d74ab49bfc5128fdaae69b39c996386101decb5c084211dbede79"
+  },
+  "port": {
+    "command": "./stock json -",
+    "ran_on": "Linux x86-64 container, built from Blood",
+    "sha256": "158da509660d05c5bc3c5a2a14dcd174d599bb8ac8128d13e75de0283eb6f44a",
+    "note": "An early port, before the bug was fixed. It is not the port in examples/stock."
+  },
+  "runs": [
+    {
+      "price": "2.50",
+      "stdin": "A1,Rice,5,2.50\n",
+      "original": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"2.50\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "port": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"2.50\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "note": "An ordinary price."
+    },
+    {
+      "price": "19.999",
+      "stdin": "A1,Rice,5,19.999\n",
+      "original": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"20.00\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "port": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"20.00\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "note": "Both round up to two decimals."
+    },
+    {
+      "price": "1.005",
+      "stdin": "A1,Rice,5,1.005\n",
+      "original": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"1.01\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "port": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"1.01\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "note": "An exact half. Both round it up."
+    },
+    {
+      "price": "0",
+      "stdin": "A1,Rice,5,0\n",
+      "original": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"0.00\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "port": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"0.00\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "note": "Plain zero."
+    },
+    {
+      "price": "-1",
+      "stdin": "A1,Rice,5,-1\n",
+      "original": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "error: line 1: bad price\n"
+      },
+      "port": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "error: line 1: bad price\n"
+      },
+      "note": "Both refuse a negative price."
+    },
+    {
+      "price": "abc",
+      "stdin": "A1,Rice,5,abc\n",
+      "original": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "error: line 1: bad number\n"
+      },
+      "port": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "error: line 1: bad number\n"
+      },
+      "note": "Both refuse text."
+    },
+    {
+      "price": "1e3",
+      "stdin": "A1,Rice,5,1e3\n",
+      "original": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"1000.00\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "port": {
+        "exit": 1,
+        "stdout": "",
+        "stderr": "error: line 1: bad number\n"
+      },
+      "note": "Python reads 1e3 as 1000. This port cannot read exponents, and its own notes list that as a known gap."
+    },
+    {
+      "price": "-0",
+      "stdin": "A1,Rice,5,-0\n",
+      "original": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"-0.00\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "port": {
+        "exit": 0,
+        "stdout": "[{\"name\": \"Rice\", \"price\": \"0.00\", \"qty\": 5, \"sku\": \"A1\"}]\n",
+        "stderr": ""
+      },
+      "note": "Python keeps the minus sign on zero. The port loses it. Nobody had noticed this one."
+    }
+  ]
+}

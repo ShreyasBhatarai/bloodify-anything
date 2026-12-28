@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bloodify Anything: find where a Blood port is wrong</title>
+  <meta name="description" content="An open-source Claude Code plugin. Your AI agent converts a command-line app to Blood. Bloodify looks for inputs where the new program behaves differently from the original.">
+  <meta name="theme-color" content="#160709">
+  <!-- Social sites need full addresses here. Everything else on this page uses relative ones. -->
+  <link rel="canonical" href="https://shreyasbhatarai.github.io/bloodify-anything/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://shreyasbhatarai.github.io/bloodify-anything/">
+  <meta property="og:title" content="Your AI agent says the port is done. Bloodify finds the input that proves it isn't.">
+  <meta property="og:description" content="An open-source Claude Code plugin for converting command-line apps to Blood, and for finding where the port and the original differ.">
+  <meta property="og:image" content="https://shreyasbhatarai.github.io/bloodify-anything/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="For the price -0, the original prints -0.00 and the port prints 0.00">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="demo.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to the content</a>
+
+  <header class="top">
+    <a class="brand" href="./"><img src="favicon.svg" alt="" width="23" height="32">bloodify-anything</a>
+    <nav aria-label="Main">
+      <a href="#demo">Demo</a>
+      <a href="#how">How it works</a>
+      <a href="#results">Results</a>
+      <a href="#limits">Limits</a>
+      <a href="#docs">Docs</a>
+      <a href="https://github.com/ShreyasBhatarai/bloodify-anything">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="promise">
+        <h1><span>Your AI agent says the port is done.</span> Bloodify finds the input that proves it isn’t.</h1>
+        <p>Bloodify Anything is an open-source plugin for Claude Code. It helps your agent convert a command-line app to
+          <a href="https://github.com/anomalyco/blood">Blood</a>, then looks for inputs where the new program and the
+          original behave differently. Your agent writes the Blood. Bloodify does not convert code by itself.</p>
+      </div>
+      <svg class="drop" viewBox="0 0 240 640" preserveAspectRatio="xMidYMax meet" aria-hidden="true" focusable="false">
+        <path d="M120 -900 V380" stroke="#d61f36" stroke-width="5"/>
+        <path d="M120 356 C 171 440 207 482 207 533 A 87 87 0 0 1 33 533 C 33 482 69 440 120 356 Z" fill="#d61f36"/>
+        <path d="M81 533 l27 28 l52 -60" fill="none" stroke="#fff3f0" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div class="start">
+        <div id="install">
+          <h2>Install the plugin</h2>
+          <div class="copy">
+            <pre tabindex="0" aria-label="Install commands"><code id="install-code"><span>claude plugin marketplace add ShreyasBhatarai/bloodify-anything
+</span><span>claude plugin install bloodify-anything@bloodify-anything</span></code></pre>
+            <button type="button" data-copy="install-code" hidden>Copy commands</button>
+          </div>
+          <p>You need Python 3.9 or later and <a href="https://claude.com/claude-code">Claude Code</a>. You also need
+            a computer that runs Blood directly (Linux, or macOS 15 or later on Apple Silicon) or Docker. An Intel Mac
+            needs Docker.</p>
+        </div>
+        <div id="prompt">
+          <h2>Then ask your agent</h2>
+          <div class="copy">
+            <pre tabindex="0" aria-label="Prompt for your agent"><code id="prompt-code">Convert this project to Blood.</code></pre>
+            <button type="button" data-copy="prompt-code" hidden>Copy prompt</button>
+          </div>
+          <p>Open Claude Code in your app’s folder and paste this. The new program goes in <code>port/</code>. Your
+            original code is not changed.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="label demo" id="demo" aria-labelledby="demo-title">
+      <div class="panel intro">
+        <h2 id="demo-title">Find the prices this port gets wrong</h2>
+        <p>A small stock app was written in Python, and this is an early Blood port of it. It had a bug that nobody had
+          noticed. Pick a price and compare what the two programs print.</p>
+      </div>
+
+      <div id="live" hidden>
+        <fieldset class="panel prices">
+          <legend>Price in the input</legend>
+          <div id="choices"></div>
+        </fieldset>
+        <p class="panel input">Both programs read <code id="line"></code></p>
+        <div class="sides">
+          <div class="panel side">
+            <h3>Python original</h3>
+            <p class="big" id="original-big"></p>
+            <pre id="original-out"></pre>
+          </div>
+          <div class="panel side" id="port-side">
+            <h3>Blood port</h3>
+            <p class="big" id="port-big"></p>
+            <pre id="port-out"></pre>
+          </div>
+        </div>
+        <p class="panel verdict" id="verdict" role="status"></p>
+      </div>
+
+      <details class="panel runs" id="runs" open>
+        <summary>See all 8 recorded runs</summary>
+        <table>
+          <thead><tr><th scope="col">Price</th><th scope="col">Original</th><th scope="col">Port</th><th scope="col">Result</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><code>2.50</code></th><td data-label="Original"><code>[{"name": "Rice", "price": "2.50", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Port"><code>[{"name": "Rice", "price": "2.50", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Result">Same</td></tr>
+            <tr><th scope="row"><code>19.999</code></th><td data-label="Original"><code>[{"name": "Rice", "price": "20.00", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Port"><code>[{"name": "Rice", "price": "20.00", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Result">Same</td></tr>
+            <tr><th scope="row"><code>1.005</code></th><td data-label="Original"><code>[{"name": "Rice", "price": "1.01", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Port"><code>[{"name": "Rice", "price": "1.01", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Result">Same</td></tr>
+            <tr><th scope="row"><code>0</code></th><td data-label="Original"><code>[{"name": "Rice", "price": "0.00", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Port"><code>[{"name": "Rice", "price": "0.00", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Result">Same</td></tr>
+            <tr><th scope="row"><code>-1</code></th><td data-label="Original"><code>error: line 1: bad price</code> exit&nbsp;1</td><td data-label="Port"><code>error: line 1: bad price</code> exit&nbsp;1</td><td data-label="Result">Same</td></tr>
+            <tr><th scope="row"><code>abc</code></th><td data-label="Original"><code>error: line 1: bad number</code> exit&nbsp;1</td><td data-label="Port"><code>error: line 1: bad number</code> exit&nbsp;1</td><td data-label="Result">Same</td></tr>
+            <tr class="differs"><th scope="row"><code>1e3</code></th><td data-label="Original"><code>[{"name": "Rice", "price": "1000.00", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Port"><code>error: line 1: bad number</code> exit&nbsp;1</td><td data-label="Result">Different</td></tr>
+            <tr class="differs"><th scope="row"><code>-0</code></th><td data-label="Original"><code>[{"name": "Rice", "price": "-0.00", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Port"><code>[{"name": "Rice", "price": "0.00", "qty": 5, "sku": "A1"}]</code> exit&nbsp;0</td><td data-label="Result">Different</td></tr>
+          </tbody>
+        </table>
+      </details>
+      <p class="panel source">These are recorded outputs. We ran both real programs with each price on 29 December 2026. Neither program
+        runs in your browser. The inputs and both outputs are in <a href="evidence.json">evidence.json</a>. The port
+        <a href="https://github.com/ShreyasBhatarai/bloodify-anything/tree/main/examples/stock">in the repository</a>
+        is a later one, and <code>-0</code> is now one of its test cases.</p>
+    </section>
+
+    <section class="found" aria-labelledby="found-title">
+      <div>
+        <h2 id="found-title">Bloodify was not told about -0</h2>
+        <p>We recorded two ordinary cases from the original and ran a check on the early port. Bloodify made up
+          new inputs, found one where the outputs differ, and cut it down to one line. It then saved that line as a case,
+          so every later check tries it again.</p>
+      </div>
+      <pre tabindex="0" aria-label="Output of bloodify check"><code>$ bloodify check --port port/out
+
+### c4: stdout line 1: the original has '-' where the port has nothing
+Seen 12 time(s).
+
+args:   ['json', 'mixed.csv']
+file:   'mixed.csv' = ',Rice,5,-0\n'
+original: exit 0
+  stdout: '[{"name": "Rice", "price": "-0.00", "qty": 5, "sku": ""}]\n'
+port: exit 0
+  stdout: '[{"name": "Rice", "price": "0.00", "qty": 5, "sku": ""}]\n'</code></pre>
+    </section>
+
+    <div class="label">
+      <section class="panel" id="how" aria-labelledby="how-title">
+        <h2 id="how-title">How it works</h2>
+        <ol class="steps">
+          <li>
+            <h3>Record</h3>
+            <p class="who">Bloodify</p>
+            <p>Runs your original app on real cases and stores its output, errors, exit codes and files. The original
+              decides what is right.</p>
+            <code>bloodify record</code>
+          </li>
+          <li class="agent">
+            <h3>Port</h3>
+            <p class="who">Your agent</p>
+            <p>Writes the Blood, one part at a time. The plugin gives it the steps, a guide to Blood, and a list of
+              behaviours that change silently between languages.</p>
+            <code>bloodify blood -- build</code>
+          </li>
+          <li>
+            <h3>Check</h3>
+            <p class="who">Bloodify</p>
+            <p>Repeats every recorded case on the port, then varies them to look for differences. Your agent fixes what
+              it finds and checks again.</p>
+            <code>bloodify check</code>
+          </li>
+          <li>
+            <h3>Report</h3>
+            <p class="who">Bloodify</p>
+            <p>Lists what matched, what failed, what gave a different answer on each run, and what was not covered.</p>
+            <code>bloodify report</code>
+          </li>
+        </ol>
+      </section>
+
+      <section class="panel" id="results" aria-labelledby="results-title">
+        <h2 id="results-title">Real results</h2>
+        <!-- To add an app, copy one <tbody> and change the numbers. -->
+        <table class="results">
+          <thead><tr><th scope="col">App</th><th scope="col">Test</th><th scope="col">Matched</th></tr></thead>
+          <tbody>
+            <tr><th scope="rowgroup" rowspan="2"><a href="https://github.com/ShreyasBhatarai/bloodify-anything/tree/main/examples/stock">stock</a>
+              <span>73 lines of Python, now 100% Blood</span></th>
+              <td>Fixed cases</td><td class="num">16 of 16</td></tr>
+            <tr><td>Random inputs the agent never saw</td><td class="num">826 of 826</td></tr>
+          </tbody>
+        </table>
+        <p>A fresh AI agent wrote this port with only the plugin and the original app. We then rebuilt it separately and ran
+          these tests. This is one small app. It shows that the method can work, not that every app will go as well.</p>
+        <p>The project’s own tests also build the example port and compare it with the original on Linux x86-64 and
+          Apple Silicon. <a href="https://github.com/ShreyasBhatarai/bloodify-anything/actions/workflows/ci.yml">See the test runs</a>.</p>
+      </section>
+
+      <section class="panel" id="limits" aria-labelledby="limits-title">
+        <h2 id="limits-title">Limits</h2>
+        <p class="warning"><strong>Use it only on code you trust.</strong> Bloodify runs your app many times, directly on
+          your computer, with inputs it makes up. Do not use it on an app that deletes data, sends messages or takes
+          payments unless you have a safe way to run it.</p>
+        <dl>
+          <div><dt>Command-line apps only</dt><dd>Servers, desktop apps and mobile apps are not covered.</dd></div>
+          <div><dt>Passing is evidence, not proof</dt><dd>An input that nobody tried can still give a different answer.</dd></div>
+          <div><dt>Small so far</dt><dd>No larger app has been shown to work yet.</dd></div>
+          <div><dt>Not tested everywhere</dt><dd>Linux on ARM, Codex and Cursor have not been tried.</dd></div>
+          <div><dt>No package downloads in Docker</dt><dd>When Blood runs in Docker, <code>blood pkg add</code> cannot
+            download packages. The port is also a Linux program.</dd></div>
+          <div><dt>Blood is pre-alpha</dt><dd>Blood can change before version 1.0, so a port may need changes later.
+            Bloodify uses Blood 0.0.25.</dd></div>
+        </dl>
+      </section>
+
+      <section class="panel" id="docs" aria-labelledby="docs-title">
+        <h2 id="docs-title">Docs</h2>
+        <ul class="docs">
+          <li><a href="https://github.com/ShreyasBhatarai/bloodify-anything#readme">README</a> Install, commands, limits and common problems</li>
+          <li><a href="https://github.com/ShreyasBhatarai/bloodify-anything/tree/main/examples/stock">Stock example</a> The Python app, its Blood port, and how to compare them</li>
+          <li><a href="https://github.com/ShreyasBhatarai/bloodify-anything/blob/main/skills/bloodify/SKILL.md">The skill</a> The steps your agent follows</li>
+          <li><a href="https://github.com/ShreyasBhatarai/bloodify-anything/blob/main/skills/bloodify/references/traps.md">Porting traps</a> Behaviours that change silently between languages</li>
+          <li><a href="https://github.com/ShreyasBhatarai/bloodify-anything/blob/main/docs/design.md">Design</a> How Bloodify works inside</li>
+          <li><a href="https://github.com/ShreyasBhatarai/bloodify-anything/blob/main/CONTRIBUTING.md">Contributing</a> The most useful thing to send is an app that Bloodify handled badly</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <p>Fully open source under the <a href="https://github.com/ShreyasBhatarai/bloodify-anything/blob/main/LICENSE">MIT license</a>.
+      The code is on <a href="https://github.com/ShreyasBhatarai/bloodify-anything">GitHub</a>.</p>
+    <p>Bloodify Anything is an independent project, not made or endorsed by the makers of Blood.</p>
+  </footer>
+</body>
+</html>

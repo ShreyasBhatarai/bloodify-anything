@@ -1,0 +1,24 @@
+name: A port went wrong
+description: The port differs from the original, or Bloodify itself failed
+body:
+  - type: markdown
+    attributes:
+      value: Remove private data first. The `.bloodify` folder holds the inputs of your app.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: If a port differs, give the smallest input, the original's answer and the port's answer.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: macOS 15 on Apple Silicon, Ubuntu 24.04, Docker or not
+    validations:
+      required: true
+  - type: input
+    id: language
+    attributes:
+      label: Language of the original app

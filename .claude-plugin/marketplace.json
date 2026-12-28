@@ -1,0 +1,12 @@
+{
+  "name": "bloodify-anything",
+  "description": "Marketplace for the Bloodify Anything plugin.",
+  "owner": { "name": "Shreyas Bhattarai" },
+  "plugins": [
+    {
+      "name": "bloodify-anything",
+      "source": "./",
+      "description": "Convert a command-line app to Blood and check it against the original."
+    }
+  ]
+}

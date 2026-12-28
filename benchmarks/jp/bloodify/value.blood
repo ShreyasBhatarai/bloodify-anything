@@ -1,0 +1,232 @@
+namespace jp.value
+
+// Text is a list of code points, because a Python string can hold half of a surrogate pair
+// and Blood's str cannot.
+
+/// One Python object.
+pub enum Obj {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Big(std.bigint.BigInt),
+    Float(f64),
+    Str(Vec<u32>),
+    List(Vec<u64>),
+    Dict(Map<Vec<u32>, u64>),
+    Expref(u64),
+}
+
+/// Every object of a run. A reference is a place in `objs`: two references are equal exactly
+/// when Python's `is` is true. Objects never change once they are added.
+pub struct Heap { objs: Vec<Obj> }
+
+pub const NULL: u64 = 0
+pub const TRUE: u64 = 1
+pub const FALSE: u64 = 2
+/// All NaN that come from JSON are this one object, as in Python.
+pub const NAN: u64 = 3
+
+pub fn Heap.new() -> Heap {
+    let h = Heap { objs: [] }
+    h.objs.push(.Null)
+    h.objs.push(.Bool(true))
+    h.objs.push(.Bool(false))
+    h.objs.push(.Float(0.0 / 0.0))
+    h
+}
+
+pub fn Heap.add(mut h: Heap, move o: Obj) -> u64 {
+    h.objs.push(move o)
+    h.objs.len() - 1
+}
+
+pub fn Heap.text(mut h: Heap, s: str) -> u64 { h.add(.Str(from_str(s))) }
+
+pub fn boolean(b: bool) -> u64 { if b { TRUE } else { FALSE } }
+
+pub fn from_str(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() { out.push(c) }
+    out
+}
+
+pub fn put(mut out: Vec<u32>, s: str) {
+    for c: u32 in s.chars() { out.push(c) }
+}
+
+pub fn put_all(mut out: Vec<u32>, s: [u32]) {
+    for c in s { out.push(c) }
+}
+
+/// UTF-8. Half of a surrogate pair becomes \udXXX, as on Python's stderr, and is counted.
+pub fn encode(s: [u32], mut halves: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s {
+        if c < 0x80 {
+            out.push_byte(c.to_u8())
+        } else if c < 0x800 {
+            out.push_byte((0xc0 | (c >> 6)).to_u8())
+            out.push_byte((0x80 | (c & 0x3f)).to_u8())
+        } else if c >= 0xd800 && c < 0xe000 {
+            halves += 1
+            out.push_str("\\u")
+            for shift in [12u32, 8u32, 4u32, 0u32] { out.push_byte(hex((c >> shift) & 15)) }
+        } else if c < 0x10000 {
+            out.push_byte((0xe0 | (c >> 12)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+            out.push_byte((0x80 | (c & 0x3f)).to_u8())
+        } else {
+            out.push_byte((0xf0 | (c >> 18)).to_u8())
+            out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
+            out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+            out.push_byte((0x80 | (c & 0x3f)).to_u8())
+        }
+    }
+    out
+}
+
+/// One lower-case hexadecimal digit.
+pub fn hex(n: u32) -> u8 { if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() } }
+
+/// The name of the object's Python type.
+pub fn type_name(h: Heap, r: u64) -> str {
+    match h.objs[r] {
+        .Null => "NoneType",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Big(_) => "int",
+        .Float(_) => "float",
+        .Str(_) => "str",
+        .List(_) => "list",
+        .Dict(_) => "dict",
+        .Expref(_) => "_Expression",
+    }
+}
+
+pub fn is_number(h: Heap, r: u64) -> bool {
+    match h.objs[r] { .Int(_) => true, .Big(_) => true, .Float(_) => true, _ => false }
+}
+
+pub fn is_str(h: Heap, r: u64) -> bool { h.objs[r] is .Str(_) }
+
+pub fn is_list(h: Heap, r: u64) -> bool { h.objs[r] is .List(_) }
+
+pub fn is_dict(h: Heap, r: u64) -> bool { h.objs[r] is .Dict(_) }
+
+/// Items of a list; 0 for anything else.
+pub fn list_len(h: Heap, r: u64) -> u64 {
+    match h.objs[r] { .List(v) => v.len(), _ => 0 }
+}
+
+pub fn list_at(h: Heap, r: u64, i: u64) -> u64 {
+    match h.objs[r] { .List(v) => v[i], _ => NULL }
+}
+
+/// A copy of the references in a list; empty for anything else.
+pub fn items(h: Heap, r: u64) -> Vec<u64> {
+    match h.objs[r] { .List(v) => v.clone(), _ => [] }
+}
+
+/// The references a dict holds, in order; empty for anything else.
+pub fn dict_values(h: Heap, r: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if h.objs[r] is .Dict(m) {
+        for k in m.keys_view() { out.push(m.lookup(k) ?? NULL) }
+    }
+    out
+}
+
+/// What JMESPath takes for false: '' [] {} null and false.
+pub fn is_false(h: Heap, r: u64) -> bool {
+    match h.objs[r] {
+        .Null => true,
+        .Bool(b) => !b,
+        .Str(s) => s.is_empty(),
+        .List(v) => v.is_empty(),
+        .Dict(m) => m.len() == 0,
+        _ => false,
+    }
+}
+
+/// Python's x == y.
+pub fn equal(h: Heap, x: u64, y: u64) -> bool {
+    let todo: Vec<(u64, u64)> = [(x, y)]
+    while !todo.is_empty() {
+        let (a, b) = todo.pop() ?? (NULL, NULL)
+        let na = number(h, a)
+        let nb = number(h, b)
+        if na.is_some() || nb.is_some() {
+            if !jp.number.same(na, nb) { return false }
+            continue
+        }
+        let ok = match h.objs[a] {
+            .Str(s) => match h.objs[b] { .Str(t) => s == t, _ => false },
+            .List(s) => match h.objs[b] {
+                .List(t) => s.len() == t.len() && pair_items(s, t, mut todo),
+                _ => false,
+            },
+            .Dict(s) => match h.objs[b] {
+                .Dict(t) => s.len() == t.len() && pair_entries(s, t, mut todo),
+                _ => false,
+            },
+            _ => a == b,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Python's `x in list` and comparisons inside a list: the same object, or an equal one.
+pub fn same_or_equal(h: Heap, x: u64, y: u64) -> bool { x == y || equal(h, x, y) }
+
+fn pair_items(s: Vec<u64>, t: Vec<u64>, mut todo: Vec<(u64, u64)>) -> bool {
+    for i in 0..s.len() {
+        if s[i] != t[i] { todo.push((s[i], t[i])) }
+    }
+    true
+}
+
+fn pair_entries(s: Map<Vec<u32>, u64>, t: Map<Vec<u32>, u64>, mut todo: Vec<(u64, u64)>) -> bool {
+    for k in s.keys_view() {
+        let .Some(w) = t.lookup(k) else { return false }
+        let v = s.lookup(k) ?? NULL
+        if v != w { todo.push((v, w)) }
+    }
+    true
+}
+
+/// The object as a number. True and False are 1 and 0, as in Python.
+pub fn number(h: Heap, r: u64) -> Option<jp.number.Num> {
+    match h.objs[r] {
+        .Bool(b) => .Some(.Int(if b { 1 } else { 0 })),
+        .Int(i) => .Some(.Int(i)),
+        .Big(b) => .Some(.Big(b.clone())),
+        .Float(f) => .Some(.Float(f)),
+        _ => .None,
+    }
+}
+
+pub fn from_num(move n: jp.number.Num) -> Obj {
+    match move n { .Int(i) => .Int(i), .Big(b) => .Big(move b), .Float(f) => .Float(f) }
+}
+
+/// Text order by code point: -1, 0 or 1.
+pub fn compare_text(a: [u32], b: [u32]) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+/// A comparison's answer: null where the values have no order.
+pub fn boolean_or_null(b: Option<bool>) -> u64 {
+    match b { .Some(x) => boolean(x), .None => NULL }
+}
+
+/// The text of a name, which has only ASCII characters.
+pub fn ascii(s: [u32]) -> str {
+    let out = ""
+    for c in s { out.push_scalar(c) }
+    out
+}

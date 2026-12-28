@@ -1,0 +1,47 @@
+namespace jp.number
+
+fn shown(text: str) -> str {
+    match from_text(jp.value.from_str(text)) {
+        .Some(n) => show(n) ?? "too long",
+        .None => "none",
+    }
+}
+
+test "text to number and back" {
+    for (text, want) in [
+        ("12", "12"), (" +1_0 ", "10"), ("-0", "0"), ("1__0", "none"), ("_1", "none"), ("1.5", "1.5"), ("1e3", "1000.0"),
+        (".5", "0.5"), ("5.", "5.0"), (".", "none"), ("1e", "none"), ("nan", "nan"), ("-iNf", "-inf"), ("0x10", "none"),
+        ("1e16", "1e+16"), ("1e15", "1000000000000000.0"), ("0.0001", "0.0001"), ("0.00001", "1e-05"), ("1.5e-7", "1.5e-07"),
+        ("-0.0", "-0.0"), ("1e999", "inf"), ("5e-324", "5e-324"), ("123456789012345680.0", "1.2345678901234568e+17"),
+        ("99999999999999999999", "99999999999999999999"), ("+ 1", "none"), ("", "none"), ("33.333333333333336", "33.333333333333336"),
+    ] {
+        assert shown(text) == want
+    }
+}
+
+test "sums keep the bits that single steps lose" {
+    let tenths: Vec<Num> = []
+    for _i in 0..10 { tenths.push(.Float(0.1)) }
+    assert sum(tenths) is .Some(.Float(x)) && x == 1.0
+    assert sum([.Int(9223372036854775807), .Int(1)]) is .Some(.Big(b)) && b.to_str() == "9223372036854775808"
+}
+
+test "exact order of ints and floats" {
+    assert compare(.Int(9007199254740993), .Float(9007199254740992.0)) is .Some(1)
+    assert compare(.Float(1.5), .Int(1)) is .Some(1)
+    assert compare(.Float(-1.5), .Int(-1)) is .Some(-1)
+    assert compare(.Int(1), .Float(std.f64.NAN)) is .None
+}
+
+test "rounding to a whole number" {
+    assert round_up(.Float(-0.5)) is .Some(.Int(0))
+    assert round_down(.Float(-2.5)) is .Some(.Int(-3))
+    assert round_up(.Float(1e30)) is .Some(.Big(b)) && b.to_str() == "1000000000000000019884624838656"
+    assert round_down(.Float(std.f64.NAN)) is .None
+}
+
+test "division is rounded once" {
+    assert divide(.Int(10), 3) is .Some(x) && x == 3.3333333333333335
+    let big = std.bigint.BigInt.parse("100000000000000000000000000000")?
+    assert divide(.Big(big), 7) is .Some(y) && show_float(y) == "1.4285714285714285e+28"
+}

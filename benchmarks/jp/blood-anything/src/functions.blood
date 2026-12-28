@@ -1,0 +1,440 @@
+namespace jp
+
+/// The parameters of a JMESPath function: the allowed types of each, where an empty list allows any.
+priv struct Signature {
+    params: Vec<Vec<str>>
+    variadic: bool
+}
+
+priv fn takes(move params: Vec<Vec<str>>) -> Option<Signature> {
+    .Some(Signature { params, variadic: false })
+}
+
+/// The `@signature` of each `_func_*` method.
+priv fn signature(name: str) -> Option<Signature> {
+    match name {
+        "abs" | "ceil" | "floor" => takes([["number"]]),
+        "avg" | "sum" => takes([["array-number"]]),
+        "not_null" => .Some(Signature { params: [[]], variadic: true }),
+        "to_array" | "to_string" | "to_number" | "type" => takes([[]]),
+        "contains" => takes([["array", "string"], []]),
+        "length" => takes([["string", "array", "object"]]),
+        "ends_with" | "starts_with" => takes([["string"], ["string"]]),
+        "reverse" => takes([["array", "string"]]),
+        "join" => takes([["string"], ["array-string"]]),
+        "map" => takes([["expref"], ["array"]]),
+        "max" | "min" => takes([["array-number", "array-string"]]),
+        "sort" => takes([["array-string", "array-number"]]),
+        "merge" => .Some(Signature { params: [["object"]], variadic: true }),
+        "keys" | "values" => takes([["object"]]),
+        "sort_by" | "min_by" | "max_by" => takes([["array"], ["expref"]]),
+        _ => .None,
+    }
+}
+
+priv fn arity_error(name: str, sig: Signature, got: u64) -> Err {
+    let wanted = sig.params.len()
+    let least = if sig.variadic { "at least " } else { "" }
+    let plural = if wanted == 1 { "" } else { "s" }
+    Err { kind: ErrKind.Arity, msg: std.bytes.of_str("Expected $least$wanted argument$plural for function $name(), received $got") }
+}
+
+/// The text of `JMESPathTypeError`.
+priv fn type_error(name: str, value: V, got: str, wanted: Vec<str>) -> Err fails { Err } {
+    let msg = std.bytes.of_str("In function $name(), invalid type for value: ")
+    msg.push_bytes(py_str(value)?)
+    msg.push_str(", expected one of: [")
+    for i in 0..wanted.len() {
+        if i > 0 {
+            msg.push_str(", ")
+        }
+        msg.push('\'')
+        msg.push_str(wanted[i])
+        msg.push('\'')
+    }
+    msg.push_str("], received: \"$got\"")
+    Err { kind: ErrKind.Type, msg }
+}
+
+/// `_type_check_single`. For the items of a list the original names Python's types, not JMESPath's.
+priv fn check_type(name: str, value: V, wanted: Vec<str>) fails { Err } {
+    let have = jmes_type(value)
+    let item_types: Vec<str> = []
+    let allowed = false
+    for w in wanted {
+        if w.starts_with("array-") {
+            item_types.push(w[6..].clone())
+            allowed = allowed || have == "array"
+        } else {
+            allowed = allowed || have == w
+        }
+    }
+    if !allowed {
+        fail type_error(name, value, have, wanted)?
+    }
+    let .Arr { items } = value else { return }
+    if item_types.is_empty() || items.is_empty() {
+        return
+    }
+    // With two item types, the first item decides which one the others must have.
+    let first = jmes_type(items[0])
+    let item_type = if item_types.len() == 1 { item_types[0].clone() } else { first.clone() }
+    if !item_types.contains(item_type) {
+        fail type_error(name, items[0], py_type(items[0]), wanted)?
+    }
+    for item in items {
+        if jmes_type(item) != item_type {
+            fail type_error(name, item, py_type(item), wanted)?
+        }
+    }
+}
+
+/// `Functions.call_function`, called from `visit_function_expression`.
+pub fn Interp.call(mut t: Interp, name_text: [u8], args: Vec<V>) -> V fails { Err } {
+    check_frames(t.frames + 1)?
+    let name = std.text.from_utf8_slice(name_text) ?? ""
+    let .Some(sig) = signature(name) else {
+        fail Err { kind: ErrKind.Unknown, msg: joined("Unknown function: ", name_text, "()") }
+    }
+    let wanted = sig.params.len()
+    check_frames(t.frames + 3)?
+    if args.len() < wanted || (args.len() > wanted && !sig.variadic) {
+        fail arity_error(name, sig, args.len())
+    }
+    for i in 0..wanted {
+        if !sig.params[i].is_empty() {
+            check_frames(t.frames + 5)?
+            check_type(name, args[i], sig.params[i])?
+        }
+    }
+    let first = args[0]
+    match name {
+        "abs" => t.abs(first),
+        "avg" => t.average(first)?,
+        "ceil" => rounded(first, true)?,
+        "contains" => contains(first, args[1])?,
+        "ends_with" => match (first, args[1]) {
+            (.Str { s }, .Str { s: end }) => V.Bool { b: ends_with(s, end) },
+            _ => V.Null,
+        },
+        "floor" => rounded(first, false)?,
+        "join" => join(first, args[1]),
+        "keys" => match first {
+            .Obj { m } => V.Arr { items: m.keys().map { k => key_value(k) } },
+            _ => V.Null,
+        },
+        "length" => int((match first {
+            .Str { s } => char_len(s),
+            .Arr { items } => items.len(),
+            .Obj { m } => m.len(),
+            _ => 0,
+        }).to_i64()),
+        "map" => t.map(first, args[1])?,
+        "max" => extreme(first, true),
+        "max_by" => t.extreme_by(first, args[1], "max_by", true)?,
+        "merge" => merge(args)?,
+        "min" => extreme(first, false),
+        "min_by" => t.extreme_by(first, args[1], "min_by", false)?,
+        "not_null" => not_null(args),
+        "reverse" => reverse(first),
+        "sort" => match first {
+            .Arr { items } => V.Arr { items: picked(items, sorted_indexes(items)) },
+            _ => V.Null,
+        },
+        "sort_by" => t.sort_by(first, args[1])?,
+        "starts_with" => match (first, args[1]) {
+            (.Str { s }, .Str { s: start }) => V.Bool { b: s.len() >= start.len() && same_bytes(s[..start.len()], start) },
+            _ => V.Null,
+        },
+        "sum" => match first {
+            .Arr { items } => t.sum(items)?,
+            _ => V.Null,
+        },
+        "to_array" => match first {
+            .Arr { .. } => first.clone(),
+            _ => V.Arr { items: [first.clone()] },
+        },
+        "to_number" => t.to_number(first),
+        "to_string" => match first {
+            .Str { .. } => first.clone(),
+            _ => V.Str { s: json_dumps(first, Style.Compact)? },
+        },
+        "type" => type_name(first),
+        "values" => match first {
+            .Obj { m } => V.Arr { items: m.values_view().to_vec() },
+            _ => V.Null,
+        },
+        // `signature` knows no other name.
+        _ => V.Null,
+    }
+}
+
+/// `type`, which returns nothing for an expression reference.
+priv fn type_name(v: V) -> V {
+    if v is .Expr { .. } { V.Null } else { text(jmes_type(v)) }
+}
+
+priv fn Interp.abs(mut t: Interp, v: V) -> V {
+    match v {
+        .Int { n } => V.Int { n: n.abs() },
+        .Flt { x } => V.Flt { x: if x.is_nan() { fresh_nan(mut t.next_id) } else { x.abs() } },
+        _ => V.Null,
+    }
+}
+
+priv fn rounded(v: V, up: bool) -> V fails { Err } {
+    match v {
+        .Flt { x } => V.Int { n: round_to_int(x, up)? },
+        _ => v.clone(),
+    }
+}
+
+priv fn ends_with(s: [u8], end: [u8]) -> bool {
+    s.len() >= end.len() && same_bytes(s[s.len() - end.len()..], end)
+}
+
+priv fn contains(subject: V, search: V) -> V fails { Err } {
+    match (subject, search) {
+        (.Arr { items }, _) => V.Bool { b: list_contains(items, search) },
+        (.Str { s }, .Str { s: part }) => V.Bool { b: part.is_empty() || std.bytes.find(s, 0, s.len(), part) < s.len() },
+        _ => fail crash("TypeError: 'in <string>' requires string as left operand"),
+    }
+}
+
+priv fn join(separator: V, array: V) -> V {
+    let out: Vec<u8> = []
+    if separator is .Str { s: sep } {
+        if array is .Arr { items } {
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_bytes(sep)
+                }
+                if items[i] is .Str { s } {
+                    out.push_bytes(s)
+                }
+            }
+        }
+    }
+    V.Str { s: out }
+}
+
+/// `merge`: `dict.update` with each argument. Only the first is checked to be an object, and `update` also takes a
+/// list of pairs, where a pair is anything with two items.
+priv fn merge(args: Vec<V>) -> V fails { Err } {
+    let merged = Map.new<Vec<u8>, V>()
+    for arg in args {
+        match arg {
+            .Obj { m } => {
+                for i in 0..m.len() {
+                    set_key(mut merged, m.keys_view()[i].clone(), m.values_view()[i].clone())
+                }
+            }
+            .Arr { items } => {
+                for item in items {
+                    let pair = match item {
+                        .Arr { items: two } => two.clone(),
+                        .Str { s } => chars_of(s).map { c => V.Str { s: text_of([c], 0, 1) } },
+                        .Obj { m } => m.keys().map { k => key_value(k) },
+                        _ => fail crash("TypeError: cannot convert dictionary update sequence element to a sequence"),
+                    }
+                    if pair.len() != 2 {
+                        fail crash("ValueError: dictionary update sequence element has the wrong length; 2 is required")
+                    }
+                    set_key(mut merged, key_bytes(pair[0])?, pair[1].clone())
+                }
+            }
+            .Str { s } => {
+                if !s.is_empty() {
+                    fail crash("ValueError: dictionary update sequence element #0 has length 1; 2 is required")
+                }
+            }
+            _ => fail crash("TypeError: the argument is not iterable"),
+        }
+    }
+    V.Obj { m: merged }
+}
+
+priv fn not_null(args: Vec<V>) -> V {
+    for arg in args {
+        if !(arg is .Null) {
+            return arg.clone()
+        }
+    }
+    V.Null
+}
+
+priv fn reverse(v: V) -> V {
+    match v {
+        .Str { s } => {
+            let chars = chars_of(s)
+            chars.reverse()
+            V.Str { s: text_of(chars, 0, chars.len()) }
+        }
+        .Arr { items } => {
+            let out = items.clone()
+            out.reverse()
+            V.Arr { items: out }
+        }
+        _ => V.Null,
+    }
+}
+
+priv fn Interp.to_number(mut t: Interp, v: V) -> V {
+    match v {
+        .Int { .. } | .Flt { .. } => v.clone(),
+        .Str { s } => number_of_text(s, mut t.next_id),
+        // `float(expr)` raises a `TypeError`, which `call` reports before it gets here.
+        _ => V.Null,
+    }
+}
+
+/// `sum(items)` of numbers, as CPython 3.13 adds them: ints exactly, and floats with Neumaier's compensation
+/// until an int that does not fit in 64 bits is added to them.
+priv fn Interp.sum(mut t: Interp, items: Vec<V>) -> V fails { Err } {
+    let total = std.bigint.BigInt.zero()
+    let i: u64 = 0
+    while i < items.len() {
+        let .Int { n } = items[i] else { break }
+        total = total.add(n)
+        i += 1
+    }
+    if i == items.len() {
+        return V.Int { n: total }
+    }
+    // The first float: it is added without compensation.
+    let sum = int_to_float(total)?
+    if items[i] is .Flt { x } {
+        sum += x
+    }
+    // An int sum that left the 64-bit range keeps the plain addition for the rest.
+    let compensate = stays_small(items, i)
+    let rest = 0.0
+    for k in i + 1..items.len() {
+        match items[k] {
+            .Flt { x } => {
+                let next = sum + x
+                if compensate {
+                    rest += if sum.abs() >= x.abs() { (sum - next) + x } else { (x - next) + sum }
+                }
+                sum = next
+            }
+            .Int { n } => {
+                if compensate && !fits_i64(n) {
+                    if rest != 0.0 && rest.is_finite() {
+                        sum += rest
+                    }
+                    rest = 0.0
+                    compensate = false
+                }
+                sum += int_to_float(n)?
+            }
+            _ => {}
+        }
+    }
+    if rest != 0.0 && rest.is_finite() {
+        sum += rest
+    }
+    V.Flt { x: if sum.is_nan() { fresh_nan(mut t.next_id) } else { sum } }
+}
+
+priv fn fits_i64(n: std.bigint.BigInt) -> bool {
+    (try n.to_i64_checked()).is_ok()
+}
+
+/// Whether the first `count` ints and all their partial sums fit in 64 bits.
+priv fn stays_small(items: Vec<V>, count: u64) -> bool {
+    let total = std.bigint.BigInt.zero()
+    for i in 0..count {
+        if items[i] is .Int { n } {
+            total = total.add(n)
+            if !fits_i64(n) || !fits_i64(total) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn Interp.average(mut t: Interp, v: V) -> V fails { Err } {
+    let .Arr { items } = v else { return V.Null }
+    if items.is_empty() {
+        return V.Null
+    }
+    let x = match t.sum(items)? {
+        .Int { n } => {
+            let quotient = ratio(n, items.len())
+            if quotient.is_infinite() {
+                fail crash("OverflowError: integer division result too large for a float")
+            }
+            quotient
+        }
+        .Flt { x } => x / items.len().to_f64(),
+        _ => 0.0,
+    }
+    V.Flt { x: if x.is_nan() { fresh_nan(mut t.next_id) } else { x } }
+}
+
+/// Evaluates an expression reference, called with `extra` more Python frames than `call`'s caller has.
+priv fn Interp.apply(mut t: Interp, expr: V, value: V, extra: u64) -> V fails { Err } {
+    let .Expr { node, .. } = expr else { return V.Null }
+    t.frames += extra
+    let out = t.visit(node[0], value)?
+    t.frames -= extra
+    out
+}
+
+priv fn Interp.map(mut t: Interp, expr: V, array: V) -> V fails { Err } {
+    let .Arr { items } = array else { return V.Null }
+    let out: Vec<V> = []
+    for item in items {
+        out.push(t.apply(expr, item, 3)?)
+    }
+    V.Arr { items: out }
+}
+
+/// The key function of `sort_by`, `min_by` and `max_by`.
+priv fn Interp.key(mut t: Interp, expr: V, item: V, name: str, wanted: Vec<str>) -> V fails { Err } {
+    let key = t.apply(expr, item, 4)?
+    let have = jmes_type(key)
+    if !wanted.contains(have) {
+        fail type_error(name, key, have, wanted)?
+    }
+    key
+}
+
+priv fn Interp.sort_by(mut t: Interp, array: V, expr: V) -> V fails { Err } {
+    let .Arr { items } = array else { return V.Null }
+    if items.is_empty() {
+        return array.clone()
+    }
+    let required = jmes_type(t.apply(expr, items[0], 3)?)
+    if required != "number" && required != "string" {
+        fail type_error("sort_by", items[0], required, ["string", "number"])?
+    }
+    let keys: Vec<V> = []
+    for item in items {
+        keys.push(t.key(expr, item, "sort_by", [required.clone()])?)
+    }
+    V.Arr { items: picked(items, sorted_indexes(keys)) }
+}
+
+priv fn Interp.extreme_by(mut t: Interp, array: V, expr: V, name: str, largest: bool) -> V fails { Err } {
+    let .Arr { items } = array else { return V.Null }
+    if items.is_empty() {
+        return V.Null
+    }
+    let wanted: Vec<str> = ["number", "string"]
+    let best: u64 = 0
+    let best_key = t.key(expr, items[0], name, wanted)?
+    for i in 1..items.len() {
+        let key = t.key(expr, items[i], name, wanted)?
+        if (key is .Str { .. }) != (best_key is .Str { .. }) {
+            fail crash("TypeError: a string and a number have no order")
+        }
+        if if largest { less(best_key, key) } else { less(key, best_key) } {
+            best = i
+            best_key = move key
+        }
+    }
+    items[best].clone()
+}

@@ -1,0 +1,357 @@
+namespace jp.number
+
+/// A Python int or float. `Big` holds only what does not fit in an i64.
+pub enum Num { Int(i64), Big(std.bigint.BigInt), Float(f64) }
+
+/// Python refuses to convert between text and an int of more digits than this.
+pub const MAX_DIGITS: u64 = 4300
+
+pub fn from_big(move b: std.bigint.BigInt) -> Num {
+    let small: Option<i64> = try { .Some(b.to_i64_checked()?) } catch { std.Overflow { .. } => .None }
+    if small is .Some(i) { return .Int(i) }
+    .Big(move b)
+}
+
+fn to_big(n: Num) -> std.bigint.BigInt {
+    match n {
+        .Int(i) => std.bigint.BigInt.from_i64(i),
+        .Big(b) => b.clone(),
+        .Float(f) => trunc_big(f),
+    }
+}
+
+/// An optional minus and digits as an int. `.None` for more than 4,300 digits.
+pub fn parse_int(text: str) -> Option<Num> {
+    let digits = if text.starts_with("-") { text.len() - 1 } else { text.len() }
+    if digits > MAX_DIGITS { return .None }
+    if digits <= 18 {
+        let small: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if small is .Some(i) { return .Some(.Int(i)) }
+    }
+    let big = try { std.bigint.BigInt.parse(text)? } catch { std.Malformed { .. } => return .None }
+    .Some(from_big(move big))
+}
+
+/// Python's repr. `.None` for an int of more than 4,300 digits.
+pub fn show(n: Num) -> Option<str> {
+    match n {
+        .Int(i) => .Some("$i"),
+        .Big(b) => {
+            let s = b.to_str()
+            let digits = if b.is_neg() { s.len() - 1 } else { s.len() }
+            if digits > MAX_DIGITS { .None } else { .Some(s) }
+        }
+        .Float(f) => .Some(show_float(f)),
+    }
+}
+
+/// Python's repr of a float: the shortest digits, with an exponent below 1e-4 and from 1e16 on.
+pub fn show_float(x: f64) -> str {
+    if x != x { return "nan" }
+    if x == std.f64.INFINITY { return "inf" }
+    if x == -std.f64.INFINITY { return "-inf" }
+    // Take Blood's own text apart into digits and the place of the point.
+    let text = "$x"
+    let digits = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' {
+            exponent = std.num.parse_i64(text[i + 1..text.len()]) ?? 0
+            break
+        } else if c >= '0' && c <= '9' {
+            if digits != "" || c != '0' {
+                digits.push_byte(c)
+                if !seen_point { point += 1 }
+            } else if seen_point {
+                point -= 1
+            }
+        }
+        i += 1
+    }
+    let end = digits.len()
+    while end > 0 && digits.byte(end - 1) == '0' { end -= 1 }
+    let sig = digits[0..end].clone()
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    if sig.is_empty() { return "${sign}0.0" }
+    point += exponent  // the value is 0.SIG times ten to the power of point
+    let n = sig.len().to_i64()
+    let e = point - 1
+    if e < -4 || e >= 16 {
+        let rest = if n > 1 { ".${sig[1..end]}" } else { "" }
+        let mark = if e < 0 { "-" } else { "+" }
+        let size = if e < 0 { -e } else { e }
+        let pad = if size < 10 { "0" } else { "" }
+        return "$sign${sig[0..1]}${rest}e$mark$pad$size"
+    }
+    let out = sign.clone()
+    if point <= 0 {
+        out.push("0.")
+        for _z in point..0 { out.push("0") }
+        out.push(sig)
+    } else if point >= n {
+        out.push(sig)
+        for _z in n..point { out.push("0") }
+        out.push(".0")
+    } else {
+        out.push(sig[0..point.to_u64()])
+        out.push(".")
+        out.push(sig[point.to_u64()..end])
+    }
+    out
+}
+
+fn is_finite(x: f64) -> bool { x - x == 0.0 }
+
+/// The whole part of a finite float.
+pub fn trunc_big(x: f64) -> std.bigint.BigInt {
+    let bits = x.to_bits()
+    let e = ((bits >> 52) & 0x7ff).to_i64() - 1075
+    let m = (bits & 0xfffffffffffff) | 0x10000000000000
+    if e < -52 { return std.bigint.BigInt.zero() }
+    let size = if e < 0 {
+        std.bigint.BigInt.from_u64(m >> (-e).to_u64())
+    } else {
+        std.bigint.BigInt.from_u64(m).shl(e.to_u64())
+    }
+    if x < 0.0 { size.neg() } else { size }
+}
+
+/// Python's math.floor and math.ceil. `.None` for NaN and infinity.
+pub fn round_down(n: Num) -> Option<Num> {
+    let .Float(x) = n else { return .Some(n.clone()) }
+    if !is_finite(x) { return .None }
+    let t = trunc_big(x)
+    let whole = to_float(.Big(t.clone())) ?? x
+    if whole > x { t = t.sub(std.bigint.BigInt.one()) }
+    .Some(from_big(move t))
+}
+
+pub fn round_up(n: Num) -> Option<Num> {
+    let .Float(x) = n else { return .Some(n.clone()) }
+    if !is_finite(x) { return .None }
+    let t = trunc_big(x)
+    let whole = to_float(.Big(t.clone())) ?? x
+    if whole < x { t = t.add(std.bigint.BigInt.one()) }
+    .Some(from_big(move t))
+}
+
+pub fn absolute(n: Num) -> Num {
+    match n {
+        .Int(i) => if i < 0 { from_big(std.bigint.BigInt.from_i64(i).neg()) } else { .Int(i) },
+        .Big(b) => from_big(b.abs()),
+        .Float(f) => .Float(if f < 0.0 || f == 0.0 { 0.0 - f } else { f }),
+    }
+}
+
+/// float(n). `.None` where Python raises OverflowError.
+pub fn to_float(n: Num) -> Option<f64> {
+    match n {
+        .Int(i) => .Some(i.to_f64()),
+        .Big(b) => ratio(b, std.bigint.BigInt.one()),
+        .Float(f) => .Some(f),
+    }
+}
+
+/// a / b for ints and b above zero, rounded once to the nearest float, exact halves to even.
+fn ratio(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Option<f64> {
+    if a.is_zero() { return .Some(0.0) }
+    let top = a.abs()
+    // Scale so that the quotient has 55 or 56 bits.
+    let shift: i64 = 55 + b.bit_len().to_i64() - top.bit_len().to_i64()
+    let none = (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    let (q, r) = if shift >= 0 {
+        top.shl(shift.to_u64()).div_rem(b) ?? none
+    } else {
+        top.div_rem(b.shl((-shift).to_u64())) ?? none
+    }
+    let m = q.to_u64_wrapping()
+    let drop = q.bit_len() - 53
+    let half = 1u64 << (drop - 1).to_u32()
+    let low = m & ((1u64 << drop.to_u32()) - 1)
+    let keep = m >> drop.to_u32()
+    if low > half || (low == half && (!r.is_zero() || keep % 2 == 1)) { keep += 1 }
+    let e = drop.to_i64() - shift + 52
+    if keep == 1u64 << 53 {
+        keep = 1u64 << 52
+        e += 1
+    }
+    if e > 1023 { return .None }
+    let bits = ((e + 1023).to_u64() << 52) | (keep & 0xfffffffffffff)
+    let x = std.f64.from_bits(bits)
+    .Some(if a.is_neg() { -x } else { x })
+}
+
+/// Python's sum(). `.None` where it raises OverflowError.
+pub fn sum(xs: Vec<Num>) -> Option<Num> {
+    let i: u64 = 0
+    let whole: i64 = 0
+    while i < xs.len() {
+        let .Int(x) = xs[i] else { break }
+        let big = std.bigint.BigInt.from_i64(whole).add(std.bigint.BigInt.from_i64(x))
+        let .Int(next) = from_big(move big) else { break }
+        whole = next
+        i += 1
+    }
+    let total: Num = .Int(whole)
+    if i == xs.len() { return .Some(move total) }
+    total = add(total, xs[i])?
+    i += 1
+    // Once the total is a float, Python also keeps the bits that each step loses.
+    if total is .Float(start) {
+        let hi = start
+        let lo = 0.0
+        while i < xs.len() {
+            let x = to_float(xs[i])?
+            let t = hi + x
+            if std.f64.abs(hi) >= std.f64.abs(x) { lo += (hi - t) + x } else { lo += (x - t) + hi }
+            hi = t
+            i += 1
+        }
+        return .Some(.Float(if lo != 0.0 && is_finite(lo) { hi + lo } else { hi }))
+    }
+    while i < xs.len() {
+        total = add(total, xs[i])?
+        i += 1
+    }
+    .Some(move total)
+}
+
+fn add(a: Num, b: Num) -> Option<Num> {
+    if a is .Float(_) || b is .Float(_) { return .Some(.Float(to_float(a)? + to_float(b)?)) }
+    .Some(from_big(to_big(a).add(to_big(b))))
+}
+
+/// a / n for a count n above zero. `.None` where Python raises OverflowError.
+pub fn divide(a: Num, n: u64) -> Option<f64> {
+    if a is .Float(f) { return .Some(f / n.to_f64()) }
+    ratio(to_big(a), std.bigint.BigInt.from_u64(n))
+}
+
+/// Exact order of two numbers: -1, 0 or 1. `.None` if one is NaN.
+pub fn compare(a: Num, b: Num) -> Option<i64> {
+    match a {
+        .Float(x) => match b {
+            .Float(y) => if x < y { .Some(-1) } else if x > y { .Some(1) } else if x == y { .Some(0) } else { .None },
+            _ => .Some(-compare_big_float(to_big(b), x)?),
+        },
+        .Int(i) => match b {
+            .Int(j) => .Some(if i < j { -1 } else if i > j { 1 } else { 0 }),
+            .Big(j) => .Some(if j.is_neg() { 1 } else { -1 }),
+            .Float(y) => compare_big_float(std.bigint.BigInt.from_i64(i), y),
+        },
+        .Big(i) => match b {
+            .Float(y) => compare_big_float(i, y),
+            _ => {
+                let d = i.sub(to_big(b))
+                .Some(if d.is_neg() { -1 } else if d.is_zero() { 0 } else { 1 })
+            }
+        },
+    }
+}
+
+fn compare_big_float(a: std.bigint.BigInt, y: f64) -> Option<i64> {
+    if y != y { return .None }
+    if y == std.f64.INFINITY { return .Some(-1) }
+    if y == -std.f64.INFINITY { return .Some(1) }
+    let t = trunc_big(y)
+    let d = a.sub(t)
+    if d.is_neg() { return .Some(-1) }
+    if !d.is_zero() { return .Some(1) }
+    let whole = ratio(t, std.bigint.BigInt.one()) ?? y
+    .Some(if y > whole { -1 } else if y < whole { 1 } else { 0 })
+}
+
+/// Whether two values are equal numbers. A missing one is not a number.
+pub fn same(a: Option<Num>, b: Option<Num>) -> bool {
+    let .Some(x) = a else { return false }
+    let .Some(y) = b else { return false }
+    compare(x, y) is .Some(0)
+}
+
+/// Python's int(text), and float(text) where that fails. `.None` if both raise ValueError.
+pub fn from_text(s: [u32]) -> Option<Num> {
+    let plain = ascii_digits(s)?
+    let text = without_underscores(plain)?
+    let body = if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    let unsigned = if text.starts_with("-") { text[1..text.len()].clone() } else { body.clone() }
+    if all_digits(unsigned) && unsigned.len() <= MAX_DIGITS { return parse_int(body) }
+    let low = std.text.lower(unsigned)
+    let known = low == "inf" || low == "infinity" || low == "nan"
+    if !known && !is_decimal(unsigned) { return .None }
+    let x = if known {
+        if low == "nan" { 0.0 / 0.0 } else { std.f64.INFINITY }
+    } else {
+        try { std.num.parse_f64(unsigned)? } catch { std.Malformed { .. } => return .None }
+    }
+    .Some(.Float(if text.starts_with("-") { -x } else { x }))
+}
+
+/// Digits of other scripts as ASCII, without spaces around. `.None` if other characters are left.
+fn ascii_digits(s: [u32]) -> Option<str> {
+    let out = ""
+    let ended = false
+    for c in s {
+        let space = (c >= 9 && c <= 13) || c == 32 || (c >= 128 && jp.unicode.is_space(c))
+        if space {
+            if !out.is_empty() { ended = true }
+            continue
+        }
+        if ended { return .None }
+        if c > 32 && c < 127 {
+            out.push_byte(c.to_u8())
+        } else {
+            let d = jp.unicode.digit(c)?
+            out.push_byte((48 + d).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+/// Removes underscores, which may only stand between two digits.
+fn without_underscores(s: str) -> Option<str> {
+    let out = ""
+    for i in 0..s.len() {
+        if s.byte(i) != '_' {
+            out.push_byte(s.byte(i))
+        } else if i == 0 || i + 1 == s.len() || !is_digit(s.byte(i - 1)) || !is_digit(s.byte(i + 1)) {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    !s.is_empty()
+}
+
+/// Digits with an optional point and exponent, without a sign.
+fn is_decimal(s: str) -> bool {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < s.len() && is_digit(s.byte(i)) { i += 1; n += 1 }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        while i < s.len() && is_digit(s.byte(i)) { i += 1; n += 1 }
+    }
+    if n == 0 { return false }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        return all_digits(s[i..s.len()])
+    }
+    i == s.len()
+}

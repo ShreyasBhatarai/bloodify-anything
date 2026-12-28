@@ -48,3 +48,25 @@ jobs:
           bloodify record --original "python3 stock.py" --inputs cases.jsonl
           bloodify check --port port/out
           bloodify report
+  benchmark:
+    name: Build both benchmark ports and compare them with the original
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: bin/bloodify setup && ls -d ~/.cache/bloodify/blood/*/ >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+        with:
+          repository: jmespath/jmespath.py
+          ref: 2812594e69d43098ef60f81f4efc404c071b0418
+          path: benchmarks/jp/upstream
+      - working-directory: benchmarks/jp
+        run: |
+          mkdir original && cp -R upstream/jmespath upstream/bin/jp.py original/
+          (cd bloodify && blood build --release -o out)
+          (cd blood-anything && sh build.sh)
+          python3 tests/score.py bloodify/out blood-anything/out
+          python3 tests/speed.py

@@ -1,0 +1,117 @@
+namespace jp
+
+/// `max(items)` or `min(items)`: the first of the items that no later one passes.
+pub fn extreme(v: V, largest: bool) -> V {
+    let .Arr { items } = v else { return V.Null }
+    if items.is_empty() {
+        return V.Null
+    }
+    let best: u64 = 0
+    for i in 1..items.len() {
+        if if largest { less(items[best], items[i]) } else { less(items[i], items[best]) } {
+            best = i
+        }
+    }
+    items[best].clone()
+}
+
+pub fn picked(items: Vec<V>, order: Vec<u64>) -> Vec<V> {
+    let out = Vec.with_capacity<V>(items.len())
+    for i in order {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+/// The order of `sorted(keys)`. It is stable, and with NaN, which has no order, the result depends on the
+/// algorithm: up to 63 keys this makes the same comparisons as CPython 3.13.
+pub fn sorted_indexes(keys: Vec<V>) -> Vec<u64> {
+    let n = keys.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    if n < 2 {
+        return order
+    }
+    if n >= 64 {
+        order.sort_by { a, b => if less(keys[a], keys[b]) { Ordering.Less } else if less(keys[b], keys[a]) { Ordering.Greater } else { Ordering.Equal } }
+        return order
+    }
+    let run = first_run(keys, mut order)
+    for i in run..n {
+        let pivot = order[i]
+        let lo: u64 = 0
+        let hi = i
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if less(keys[pivot], keys[order[mid]]) {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        let k = i
+        while k > lo {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[lo] = pivot
+    }
+    order
+}
+
+priv fn reverse_range(mut order: Vec<u64>, from: u64, to: u64) {
+    let a = from
+    let b = to
+    while a + 1 < b {
+        b -= 1
+        order.swap(a, b)
+        a += 1
+    }
+}
+
+/// `count_run` of CPython's `listobject.c`: the length of the ascending run at the start, after a descending one
+/// is reversed in place.
+priv fn first_run(keys: Vec<V>, mut order: Vec<u64>) -> u64 {
+    let total = order.len()
+    let n: u64 = 1
+    while n < total && !less(keys[order[n]], keys[order[n - 1]]) {
+        n += 1
+    }
+    if n == total {
+        return n
+    }
+    // The key at n is smaller than the one before it.
+    if n > 1 {
+        if less(keys[order[0]], keys[order[n - 1]]) {
+            return n
+        }
+        // All keys before n are equal.
+        reverse_range(mut order, 0, n)
+    }
+    n += 1
+    // Equal keys inside a descending run are reversed, so that the final reversal restores their order.
+    let equal: u64 = 0
+    while n < total {
+        if less(keys[order[n]], keys[order[n - 1]]) {
+            if equal > 0 {
+                reverse_range(mut order, n - equal - 1, n)
+                equal = 0
+            }
+        } else if less(keys[order[n - 1]], keys[order[n]]) {
+            break
+        } else {
+            equal += 1
+        }
+        n += 1
+    }
+    if equal > 0 {
+        reverse_range(mut order, n - equal - 1, n)
+    }
+    reverse_range(mut order, 0, n)
+    while n < total && !less(keys[order[n]], keys[order[n - 1]]) {
+        n += 1
+    }
+    n
+}

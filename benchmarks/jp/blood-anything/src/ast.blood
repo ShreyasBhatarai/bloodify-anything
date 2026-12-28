@@ -1,0 +1,73 @@
+namespace jp
+
+/// The kinds of AST node.
+@derive(Copy, Eq)
+pub enum Kind {
+    Comparator, Current, Expref, FunctionExpression, Field, FilterProjection, Flatten, Identity, Index, IndexExpression
+    KeyValPair, Literal, MultiSelectDict, MultiSelectList, OrExpression, AndExpression, NotExpression, Pipe, Projection
+    Subexpression, Slice, ValueProjection
+}
+
+/// The kind's name in the AST printout.
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Comparator => "comparator",
+        .Current => "current",
+        .Expref => "expref",
+        .FunctionExpression => "function_expression",
+        .Field => "field",
+        .FilterProjection => "filter_projection",
+        .Flatten => "flatten",
+        .Identity => "identity",
+        .Index => "index",
+        .IndexExpression => "index_expression",
+        .KeyValPair => "key_val_pair",
+        .Literal => "literal",
+        .MultiSelectDict => "multi_select_dict",
+        .MultiSelectList => "multi_select_list",
+        .OrExpression => "or_expression",
+        .AndExpression => "and_expression",
+        .NotExpression => "not_expression",
+        .Pipe => "pipe",
+        .Projection => "projection",
+        .Subexpression => "subexpression",
+        .Slice => "slice",
+        .ValueProjection => "value_projection",
+    }
+}
+
+/// An AST node. `value` is a field, function or key name, a comparator, an index or a literal. `parts` holds the
+/// start, end and step of a slice (an int or null), which the original keeps as the node's children.
+pub struct Node {
+    kind: Kind
+    children: Vec<Node>
+    value: Option<V>
+    parts: Vec<V>
+}
+
+pub fn node(kind: Kind, move children: Vec<Node>) -> Node {
+    Node { kind, children, value: .None, parts: [] }
+}
+
+pub fn valued(kind: Kind, move value: V, move children: Vec<Node>) -> Node {
+    Node { kind, children, value: .Some(value), parts: [] }
+}
+
+pub fn identity() -> Node {
+    node(Kind.Identity, [])
+}
+
+/// The node as the dict that the original prints.
+pub fn node_dict(n: Node) -> V {
+    let children: Vec<V> = n.parts.clone()
+    for child in n.children {
+        children.push(node_dict(child))
+    }
+    let m = Map.new<Vec<u8>, V>()
+    m.insert(std.bytes.of_str("type"), text(n.kind.name()))
+    m.insert(std.bytes.of_str("children"), V.Arr { items: children })
+    if n.value is .Some(v) {
+        m.insert(std.bytes.of_str("value"), v.clone())
+    }
+    V.Obj { m }
+}

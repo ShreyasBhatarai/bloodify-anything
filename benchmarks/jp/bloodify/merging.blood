@@ -1,0 +1,88 @@
+namespace jp.merging
+
+// The original checks only the first argument of merge(). Python's dict.update then also takes a
+// list of pairs, whose keys need not be text. Such a key is kept as this mark and its repr.
+pub const MARK: u32 = 0x110000
+
+fn crash(why: str) -> jp.fault.Fault { jp.fault.Fault.Crash { why: why.clone() } }
+
+/// The original's merge(): later arguments win, and a key keeps its first place.
+pub fn merge(mut h: jp.value.Heap, args: Vec<u64>) -> u64 fails { jp.fault.Fault } {
+    let out: Map<Vec<u32>, u64> = Map.new()
+    for r in args {
+        if h.objs[r] is .Dict(d) {
+            for k in d.keys_view() { put(mut out, k, d.lookup(k) ?? jp.value.NULL) }
+            continue
+        }
+        if !jp.value.is_list(h, r) && !jp.value.is_str(h, r) { fail crash("object is not iterable") }
+        for item in elements(mut h, r) {
+            let pair = elements(mut h, item)
+            if pair.len() != 2 { fail crash("cannot convert dictionary update sequence") }
+            put(mut out, key_of(h, pair[0])?, pair[1])
+        }
+    }
+    h.add(.Dict(move out))
+}
+
+/// Sets a key. 1, 1.0 and True are one key in Python, and the first of them stays.
+fn put(mut out: Map<Vec<u32>, u64>, key: Vec<u32>, r: u64) {
+    let same = key.clone()
+    if !key.is_empty() && key[0] == MARK && !out.contains(key) {
+        for k in out.keys_view() {
+            if !k.is_empty() && k[0] == MARK && jp.number.same(number_of(k), number_of(key)) { same = k.clone() }
+        }
+    }
+    out.insert(move same, r)
+}
+
+/// The number that a marked key stands for.
+fn number_of(k: [u32]) -> Option<jp.number.Num> {
+    let name = jp.value.ascii(k[1..k.len()])
+    match name { "True" => .Some(.Int(1)), "False" => .Some(.Int(0)), _ => jp.number.from_text(k[1..k.len()]) }
+}
+
+/// What Python's iteration gives: items, characters or keys.
+fn elements(mut h: jp.value.Heap, r: u64) -> Vec<u64> {
+    let texts: Vec<Vec<u32>> = []
+    if h.objs[r] is .List(v) { return v.clone() }
+    if h.objs[r] is .Str(s) { for c in s { texts.push([c]) } }
+    if h.objs[r] is .Dict(d) { texts = d.keys_view().to_vec() }
+    let out: Vec<u64> = []
+    for t in texts { out.push(key_object(mut h, t)) }
+    out
+}
+
+fn key_of(h: jp.value.Heap, r: u64) -> Vec<u32> fails { jp.fault.Fault } {
+    if h.objs[r] is .Str(s) { return s.clone() }
+    if jp.value.is_list(h, r) || jp.value.is_dict(h, r) { fail crash("unhashable type") }
+    if h.objs[r] is .Expref(_) { fail crash("keys must be str, int, float, bool or None") }
+    let out: Vec<u32> = [MARK]
+    let _depth = jp.render.render(h, r, .Repr, mut out)?
+    out
+}
+
+/// The object that a key of a dict stands for.
+pub fn key_object(mut h: jp.value.Heap, k: [u32]) -> u64 {
+    if k.is_empty() || k[0] != MARK { return h.add(.Str(k.to_vec())) }
+    let name = jp.value.ascii(k[1..k.len()])
+    match name {
+        "None" => jp.value.NULL,
+        "True" => jp.value.TRUE,
+        "False" => jp.value.FALSE,
+        _ => {
+            let n = jp.number.from_text(k[1..k.len()]) ?? .Int(0)
+            h.add(jp.value.from_num(move n))
+        }
+    }
+}
+
+/// A marked key as json.dumps or repr writes it.
+pub fn show_key(k: [u32], json: bool) -> str {
+    let name = jp.value.ascii(k[1..k.len()])
+    if !json { return name }
+    let word = match name {
+        "None" => "null", "True" => "true", "False" => "false", "nan" => "NaN", "inf" => "Infinity", "-inf" => "-Infinity",
+        _ => return "\"$name\"",
+    }
+    "\"$word\""
+}

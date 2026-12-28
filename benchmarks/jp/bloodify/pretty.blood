@@ -1,0 +1,155 @@
+namespace jp.pretty
+
+// Python's pprint.pformat, with its usual width of 80. A width can go below zero, hence i64.
+const WIDTH: i64 = 80
+
+/// The syntax tree as the dicts and lists that the original builds.
+pub fn tree_object(mut h: jp.value.Heap, tree: jp.parser.Tree) -> u64 {
+    build(mut h, tree, tree.root)
+}
+
+fn build(mut h: jp.value.Heap, tree: jp.parser.Tree, node: u64) -> u64 {
+    let kids: Vec<u64> = []
+    for k in tree.branches[node].kids {
+        kids.push(if tree.branches[node].node == .Slice { k } else { build(mut h, tree, k) })
+    }
+    let fields: Map<Vec<u32>, u64> = Map.new()
+    fields.insert(jp.value.from_str("children"), h.add(.List(move kids)))
+    fields.insert(jp.value.from_str("type"), h.text(tree.branches[node].node.name()))
+    if tree.branches[node].value is .Some(v) { fields.insert(jp.value.from_str("value"), v) }
+    h.add(.Dict(move fields))
+}
+
+/// `d` is the depth of the same call of _format in Python, where main() is 2. `split` tells whether a
+/// string was cut into words before: the first time, Python nests deeper to prepare its pattern.
+pub fn format(h: jp.value.Heap, r: u64, indent: i64, allowance: i64, d: u64, mut split: bool, mut out: Vec<u32>) -> () fails { jp.fault.Fault } {
+    let line: Vec<u32> = []
+    let nested = jp.render.render(h, r, .Sorted, mut line)?
+    jp.fault.check_depth(d + 3 + 2 * nested)?
+    if line.len().to_i64() <= WIDTH - indent - allowance {
+        jp.value.put_all(mut out, line)
+        return
+    }
+    match h.objs[r] {
+        .Str(s) => {
+            if s.is_empty() { jp.value.put(mut out, "''") } else {
+                if string(s, indent, allowance, mut out) {
+                    if !split { jp.fault.check_depth(d + 9)? }
+                    split = true
+                }
+            }
+        }
+        .List(v) => {
+            out.push('[')
+            for i in 0..v.len() {
+                if i > 0 { new_line(mut out, indent + 1) }
+                format(h, v[i], indent + 1, if i + 1 == v.len() { allowance + 1 } else { 1 }, d + 3, mut split, mut out)?
+            }
+            out.push(']')
+        }
+        .Dict(m) => {
+            out.push('{')
+            let keys = m.keys_view().to_vec()
+            jp.render.sort_keys(mut keys)
+            for i in 0..keys.len() {
+                if i > 0 { new_line(mut out, indent + 1) }
+                let before = out.len()
+                jp.render.quote_python(keys[i], mut out)
+                jp.value.put(mut out, ": ")
+                let used = (out.len() - before).to_i64()
+                let last = i + 1 == keys.len()
+                format(h, m.lookup(keys[i]) ?? jp.value.NULL, indent + 1 + used, if last { allowance + 1 } else { 1 }, d + 3, mut split, mut out)?
+            }
+            out.push('}')
+        }
+        _ => jp.value.put_all(mut out, line),
+    }
+}
+
+fn new_line(mut out: Vec<u32>, indent: i64) {
+    out.push(',')
+    break_line(mut out, indent)
+}
+
+fn break_line(mut out: Vec<u32>, indent: i64) {
+    out.push(10)
+    for _i in 0..indent { out.push(32) }
+}
+
+fn quoted(s: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    jp.render.quote_python(s, mut out)
+    out
+}
+
+/// A long string, cut after line ends and between words into pieces on lines of their own.
+/// Returns whether a line was too long and had to be cut between words.
+fn string(s: [u32], indent: i64, allowance: i64, mut out: Vec<u32>) -> bool {
+    let cut = false
+    let pieces: Vec<Vec<u32>> = []
+    let width = WIDTH - indent
+    let lines = split_lines(s)
+    for i in 0..lines.len() {
+        let last_line = i + 1 == lines.len()
+        let whole = quoted(lines[i])
+        if whole.len().to_i64() <= (if last_line { width - allowance } else { width }) {
+            pieces.push(whole)
+            continue
+        }
+        cut = true
+        let words = split_words(lines[i])
+        let current: Vec<u32> = []
+        for j in 0..words.len() {
+            let room = if last_line && j + 1 == words.len() { width - allowance } else { width }
+            let longer = current.clone()
+            jp.value.put_all(mut longer, words[j])
+            if quoted(longer).len().to_i64() > room {
+                if !current.is_empty() { pieces.push(quoted(current)) }
+                current = words[j].clone()
+            } else {
+                current = longer
+            }
+        }
+        if !current.is_empty() { pieces.push(quoted(current)) }
+    }
+    for i in 0..pieces.len() {
+        if i > 0 { break_line(mut out, indent) }
+        jp.value.put_all(mut out, pieces[i])
+    }
+    cut
+}
+
+/// Python's s.splitlines(True).
+fn split_lines(s: [u32]) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let line: Vec<u32> = []
+    for i in 0..s.len() {
+        let c = s[i]
+        line.push(c)
+        if c == 13 && i + 1 < s.len() && s[i + 1] == 10 { continue }
+        if (c >= 10 && c <= 13) || (c >= 0x1c && c <= 0x1e) || c == 0x85 || c == 0x2028 || c == 0x2029 {
+            out.push(line.clone())
+            line.clear()
+        }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+/// Words, each with the spaces after it.
+fn split_words(s: [u32]) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let word: Vec<u32> = []
+    let after_space = false
+    for c in s {
+        let space = jp.unicode.is_space(c)
+        if after_space && !space {
+            out.push(word.clone())
+            word.clear()
+        }
+        word.push(c)
+        after_space = space
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}

@@ -1,0 +1,80 @@
+namespace jp
+
+struct Reply { code: u8, out: std.bytes.Bytes, err: std.bytes.Bytes }
+
+fn reply(code: u8, out: str, err: str) -> Reply {
+    let o = std.bytes.Bytes.new()
+    o.push_str(out)
+    let e = std.bytes.Bytes.new()
+    e.push_str(err)
+    Reply { code, out: move o, err: move e }
+}
+
+/// The original ends with a traceback here. The port says why in one line.
+fn crash(why: str) -> Reply { reply(1, "", "jp.py: error: $why\n") }
+
+/// The --ast option: prints the syntax tree and reads no data.
+pub fn show_tree(expression: [u32]) -> Vec<u32> fails { jp.fault.Fault } {
+    let h = jp.value.Heap.new()
+    let tree = jp.parser.parse(mut h, expression)?
+    let top = jp.pretty.tree_object(mut h, tree)
+    let out: Vec<u32> = []
+    let split = false
+    jp.pretty.format(h, top, 0, 0, 5, mut split, mut out)?
+    out.push(10)
+    out
+}
+
+/// Prints what the expression selects from the JSON text.
+pub fn search(expression: [u32], data: [u32]) -> Vec<u32> fails { jp.fault.Fault } {
+    let h = jp.value.Heap.new()
+    let top = try { jp.json.loads(mut h, data)? } catch {
+        jp.json.Bad { why, .. } => fail jp.fault.Fault.Crash { why: "the input is not valid JSON: $why" },
+    }
+    let tree = jp.parser.parse(mut h, expression)?
+    let (after, found) = jp.eval.search(move h, move tree, top)?
+    let out: Vec<u32> = []
+    let _depth = jp.render.render(after, found, .Pretty, mut out)?
+    out.push(10)
+    out
+}
+
+fn read_data(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !file.is_empty() { return std.sys.Fs.read_text(file)? }
+    std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+}
+
+fn run(expression: str, file: str, ast: bool) -> Reply needs { std.sys.Fs, std.sys.Stdio } {
+    let data = ""
+    if !ast {
+        data = try { read_data(file)? } catch {
+            std.sys.IoError { .. } => return crash("cannot read the input: ${if file.is_empty() { "stdin" } else { file }}"),
+            std.Malformed { .. } => return crash("the input is not UTF-8"),
+        }
+    }
+    let query = jp.value.from_str(expression)
+    let halves: u64 = 0
+    let text = try { if ast { show_tree(query)? } else { search(query, jp.value.from_str(data))? } } catch {
+        jp.fault.Fault.Crash { why } => return crash(why),
+        jp.fault.Fault.Report { text } => {
+            if ast { return crash("the expression is not valid") }
+            text.push(10)
+            return Reply { code: 1, out: std.bytes.Bytes.new(), err: jp.value.encode(text, mut halves) }
+        }
+    }
+    let out = jp.value.encode(text, mut halves)
+    if halves > 0 { return crash("the result has half of a surrogate pair, which UTF-8 cannot hold") }
+    Reply { code: 0, out, err: std.bytes.Bytes.new() }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let r = match jp.options.parse(std.os.args()) {
+            .Stop { code, out, err } => reply(code, out, err),
+            .Run { expression, file, ast } => run(expression, file, ast),
+        }
+        try { std.sys.Stdio.write_out(r.out)? } catch { std.sys.IoError { .. } => return 1 }
+        try { std.sys.Stdio.write_err_bytes(r.err)? } catch { std.sys.IoError { .. } => return 1 }
+        r.code
+    }
+}

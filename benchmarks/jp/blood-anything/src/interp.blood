@@ -1,0 +1,256 @@
+namespace jp
+
+/// `TreeInterpreter`. `next_id` numbers the objects that Python tells apart by identity; `frames` is the number
+/// of Python frames that the original would have on its stack.
+@derive(Copy)
+pub struct Interp {
+    next_id: u64
+    frames: u64
+}
+
+/// `ParsedResult.search`, called with `frames` Python frames on the stack.
+pub fn search(n: Node, data: V, frames: u64) -> V fails { Err } {
+    let t = Interp { next_id: 0, frames: frames + 1 }
+    t.visit(n, data)?
+}
+
+/// The part of `value` that the node selects, without a copy, when the node only looks up fields.
+priv fn peek(n: Node, value: V) -> Option<view V> {
+    match n.kind {
+        .Current | .Identity => .Some(value),
+        .Field => match (value, n.value) {
+            (.Obj { m }, .Some(.Str { s })) => m.get_view(s),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// `list[i]`, `.None` when the index is out of range.
+priv fn list_index(len: u64, n: std.bigint.BigInt) -> Option<u64> {
+    let i = n.to_i64_checked() ?? return .None
+    let size = len.to_i64()
+    let k = if i < 0 { if i < -size { return .None } else { i + size } } else { i }
+    if k < size { .Some(k.to_u64()) } else { .None }
+}
+
+/// A slice bound as an i64: larger ints stop at the limits, as in Python.
+priv fn bound(v: V) -> Option<i64> {
+    match v {
+        .Int { n } => .Some(n.to_i64_checked() ?? (if n.is_neg() { std.i64.MIN + 1 } else { std.i64.MAX })),
+        _ => .None,
+    }
+}
+
+/// `items[start:end:step]`.
+priv fn take_slice(items: Vec<V>, parts: Vec<V>) -> V fails { Err } {
+    let step = bound(parts[2]) ?? 1
+    if step == 0 {
+        fail crash("ValueError: slice step cannot be zero")
+    }
+    let len = items.len().to_i64()
+    let low: i64 = if step < 0 { -1 } else { 0 }
+    let high = if step < 0 { len - 1 } else { len }
+    let start = clip(bound(parts[0]), if step < 0 { high } else { low }, len, low, high)
+    let end = clip(bound(parts[1]), if step < 0 { low } else { high }, len, low, high)
+    let out: Vec<V> = []
+    let i = start
+    while if step > 0 { i < end } else { i > end } {
+        out.push(items[i.to_u64()].clone())
+        // Stop instead of overflowing: such a step always leaves the list.
+        if step > len || step < -len {
+            break
+        }
+        i += step
+    }
+    V.Arr { items: out }
+}
+
+priv fn clip(given: Option<i64>, missing: i64, len: i64, low: i64, high: i64) -> i64 {
+    let .Some(x) = given else { return missing }
+    let from_start = if x < 0 { x + len } else { x }
+    std.num.clamp(from_start, low, high)
+}
+
+/// `_equals`: like Python's `==`, but 0 and 1 differ from false and true.
+priv fn equals(x: V, y: V) -> bool {
+    match (x, y) {
+        (.Bool { b: a }, .Bool { b }) => a == b,
+        (.Bool { .. }, _) => false,
+        (_, .Bool { .. }) => false,
+        _ => py_equal(x, y),
+    }
+}
+
+priv fn is_comparable(v: V) -> bool {
+    v is .Int { .. } | .Flt { .. } | .Str { .. }
+}
+
+priv fn compare(op: str, x: V, y: V) -> V fails { Err } {
+    if op == "eq" {
+        return V.Bool { b: equals(x, y) }
+    }
+    if op == "ne" {
+        return V.Bool { b: !equals(x, y) }
+    }
+    if !is_comparable(x) || !is_comparable(y) {
+        return V.Null
+    }
+    if (x is .Str { .. }) != (y is .Str { .. }) {
+        fail crash("TypeError: a string and a number have no order")
+    }
+    let order = match (x, y) {
+        (.Str { s: a }, .Str { s: b }) => Option.Some(std.bytes.cmp(a, b)),
+        _ => num_order(x, y),
+    }
+    let b = match order {
+        .Some(.Less) => op == "lt" || op == "lte",
+        .Some(.Greater) => op == "gt" || op == "gte",
+        .Some(.Equal) => op == "lte" || op == "gte",
+        .None => false,
+    }
+    V.Bool { b }
+}
+
+/// `TreeInterpreter.visit`. Enters with the caller's frames.
+pub fn Interp.visit(mut t: Interp, n: Node, value: V) -> V fails { Err } {
+    // `visit` and `visit_<kind>`.
+    t.frames += 2
+    check_frames(t.frames)?
+    let out = match n.kind {
+        .Current | .Identity | .Field => if peek(n, value) is .Some(found) { found.to_owned() } else { V.Null },
+        .Literal => n.value.clone() ?? V.Null,
+        .Subexpression | .IndexExpression | .Pipe => {
+            let result = t.visit(n.children[0], value)?
+            for i in 1..n.children.len() {
+                result = t.visit(n.children[i], result)?
+            }
+            result
+        }
+        .Comparator => {
+            let x = t.visit(n.children[0], value)?
+            let y = t.visit(n.children[1], value)?
+            check_frames(t.frames + 9)?
+            let op = if n.value is .Some(.Str { s }) { std.text.from_utf8_slice(s) ?? "" } else { "" }
+            compare(op, x, y)?
+        }
+        .Expref => {
+            t.next_id += 1
+            V.Expr { node: [n.children[0].clone()], id: t.next_id }
+        }
+        .FunctionExpression => {
+            let args: Vec<V> = []
+            for child in n.children {
+                args.push(t.visit(child, value)?)
+            }
+            let name: Vec<u8> = if n.value is .Some(.Str { s }) { s.clone() } else { [] }
+            t.call(name, args)?
+        }
+        .FilterProjection => t.filter_projection(n, value)?,
+        .Flatten => match t.visit(n.children[0], value)? {
+            .Arr { items } => {
+                let merged: Vec<V> = []
+                for item in move items {
+                    match item {
+                        .Arr { items: inner } => merged.append_cloned(inner),
+                        _ => merged.push(item.clone()),
+                    }
+                }
+                V.Arr { items: merged }
+            }
+            _ => V.Null,
+        },
+        .Index => match (value, n.value) {
+            (.Arr { items }, .Some(.Int { n: i })) => match list_index(items.len(), i) {
+                .Some(k) => items[k].clone(),
+                .None => V.Null,
+            },
+            _ => V.Null,
+        },
+        .Slice => match value {
+            .Arr { items } => take_slice(items, n.parts)?,
+            _ => V.Null,
+        },
+        .KeyValPair => t.visit(n.children[0], value)?,
+        .MultiSelectDict => {
+            if value is .Null {
+                V.Null
+            } else {
+                let m = Map.new<Vec<u8>, V>()
+                for child in n.children {
+                    let found = t.visit(child, value)?
+                    if child.value is .Some(.Str { s }) {
+                        m.insert(s.clone(), move found)
+                    }
+                }
+                V.Obj { m }
+            }
+        }
+        .MultiSelectList => {
+            if value is .Null {
+                V.Null
+            } else {
+                let items: Vec<V> = []
+                for child in n.children {
+                    items.push(t.visit(child, value)?)
+                }
+                V.Arr { items }
+            }
+        }
+        .OrExpression => {
+            let matched = t.visit(n.children[0], value)?
+            check_frames(t.frames + 1)?
+            if is_false(matched) { t.visit(n.children[1], value)? } else { matched }
+        }
+        .AndExpression => {
+            let matched = t.visit(n.children[0], value)?
+            check_frames(t.frames + 1)?
+            if is_false(matched) { matched } else { t.visit(n.children[1], value)? }
+        }
+        .NotExpression => {
+            let result = t.visit(n.children[0], value)?
+            // Unless the result is a bool, `isinstance(result, Number)` takes seven more frames the first time.
+            check_frames(t.frames + (if result is .Bool { .. } { 1 } else { 7 }))?
+            V.Bool { b: is_false(result) }
+        }
+        .Projection => match t.visit(n.children[0], value)? {
+            .Arr { items } => t.project(n.children[1], items)?,
+            _ => V.Null,
+        },
+        .ValueProjection => match t.visit(n.children[0], value)? {
+            .Obj { m } => t.project(n.children[1], m.values_view())?,
+            _ => V.Null,
+        },
+    }
+    t.frames -= 2
+    out
+}
+
+/// The results of the node for each item, without the nulls.
+priv fn Interp.project(mut t: Interp, n: Node, items: [V]) -> V fails { Err } {
+    let out: Vec<V> = []
+    for item in items {
+        let current = t.visit(n, item)?
+        if !(current is .Null) {
+            out.push(move current)
+        }
+    }
+    V.Arr { items: out }
+}
+
+priv fn Interp.filter_projection(mut t: Interp, n: Node, value: V) -> V fails { Err } {
+    let base = t.visit(n.children[0], value)?
+    let .Arr { items } = base else { return V.Null }
+    let out: Vec<V> = []
+    for item in items {
+        let keep = t.visit(n.children[2], item)?
+        check_frames(t.frames + 2)?
+        if !is_false(keep) {
+            let current = t.visit(n.children[1], item)?
+            if !(current is .Null) {
+                out.push(move current)
+            }
+        }
+    }
+    V.Arr { items: out }
+}

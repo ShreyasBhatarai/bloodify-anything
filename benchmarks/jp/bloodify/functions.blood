@@ -1,0 +1,286 @@
+namespace jp.functions
+
+/// What each argument may be, in the original's words. An empty list allows anything.
+struct Signature { params: Vec<Vec<str>>, variadic: bool = false }
+
+fn signature(name: str) -> Option<Signature> {
+    let numbers: Vec<str> = ["array-number"]
+    if name == "abs" || name == "ceil" || name == "floor" { return .Some(Signature { params: [["number"]] }) }
+    if name == "avg" || name == "sum" { return .Some(Signature { params: [numbers] }) }
+    if name == "not_null" { return .Some(Signature { params: [[]], variadic: true }) }
+    if name == "to_array" || name == "to_string" || name == "to_number" || name == "type" { return .Some(Signature { params: [[]] }) }
+    if name == "contains" { return .Some(Signature { params: [["array", "string"], []] }) }
+    if name == "length" { return .Some(Signature { params: [["string", "array", "object"]] }) }
+    if name == "ends_with" || name == "starts_with" { return .Some(Signature { params: [["string"], ["string"]] }) }
+    if name == "reverse" { return .Some(Signature { params: [["array", "string"]] }) }
+    if name == "join" { return .Some(Signature { params: [["string"], ["array-string"]] }) }
+    if name == "map" { return .Some(Signature { params: [["expref"], ["array"]] }) }
+    if name == "max" || name == "min" { return .Some(Signature { params: [["array-number", "array-string"]] }) }
+    if name == "sort" { return .Some(Signature { params: [["array-string", "array-number"]] }) }
+    if name == "merge" { return .Some(Signature { params: [["object"]], variadic: true }) }
+    if name == "keys" || name == "values" { return .Some(Signature { params: [["object"]] }) }
+    if name == "sort_by" || name == "min_by" || name == "max_by" { return .Some(Signature { params: [["array"], ["expref"]] }) }
+    .None
+}
+
+/// JMESPath's name for a Python type.
+fn kind(python: str) -> str {
+    match python {
+        "bool" => "boolean",
+        "list" => "array",
+        "dict" => "object",
+        "NoneType" => "null",
+        "str" => "string",
+        "_Expression" => "expref",
+        _ => "number",
+    }
+}
+
+fn crash(why: str) -> jp.fault.Fault { jp.fault.Fault.Crash { why: why.clone() } }
+
+fn type_error(h: jp.value.Heap, function: str, value: u64, received: str, allowed: Vec<str>) -> jp.fault.Fault {
+    let text = jp.value.from_str("invalid-type: In function $function(), invalid type for value: ")
+    try { jp.render.plain(h, value, mut text)? } catch {
+        jp.fault.Fault.Crash { why } => return jp.fault.Fault.Crash { why },
+        jp.fault.Fault.Report { text } => return jp.fault.Fault.Report { text },
+    }
+    let list = std.text.join(allowed, "', '")
+    jp.value.put(mut text, ", expected one of: ['$list'], received: \"$received\"")
+    jp.fault.Fault.Report { text }
+}
+
+fn check_type(h: jp.value.Heap, function: str, value: u64, allowed: Vec<str>) -> () fails { jp.fault.Fault } {
+    let python = jp.value.type_name(h, value)
+    let item_kinds: Vec<str> = []
+    let ok = false
+    for a in allowed {
+        if a.starts_with("array-") {
+            item_kinds.push(a[6..a.len()].clone())
+            if python == "list" { ok = true }
+        } else if a == kind(python) {
+            ok = true
+        }
+    }
+    if !ok { fail type_error(h, function, value, kind(python), allowed) }
+    if item_kinds.is_empty() || jp.value.list_len(h, value) == 0 { return }
+    // With two choices, the first item decides which one it is.
+    let first = kind(jp.value.type_name(h, jp.value.list_at(h, value, 0)))
+    let wanted = if item_kinds.len() == 1 { item_kinds[0].clone() } else { first.clone() }
+    if !item_kinds.contains(wanted) {
+        let item = jp.value.list_at(h, value, 0)
+        fail type_error(h, function, item, jp.value.type_name(h, item), allowed)
+    }
+    for item in jp.value.items(h, value) {
+        let name = jp.value.type_name(h, item)
+        if kind(name) != wanted { fail type_error(h, function, item, name, allowed) }
+    }
+}
+
+/// Calls a JMESPath function. `d` is the depth of the original's call_function.
+pub fn call(mut m: jp.eval.Machine, name: str, args: Vec<u64>, d: u64) -> u64 fails { jp.fault.Fault } {
+    let .Some(s) = signature(name) else {
+        fail jp.fault.Fault.Report { text: jp.value.from_str("unknown-function: Unknown function: $name()") }
+    }
+    let n = s.params.len()
+    if args.len() < n || (args.len() > n && !s.variadic) {
+        let least = if s.variadic { "at least " } else { "" }
+        let plural = if n == 1 { "" } else { "s" }
+        fail jp.fault.Fault.Report {
+            text: jp.value.from_str("invalid-arity: Expected $least$n argument$plural for function $name(), received ${args.len()}"),
+        }
+    }
+    jp.fault.check_depth(d + 2)?
+    for i in 0..n {
+        if s.params[i].is_empty() { continue }
+        jp.fault.check_depth(d + 4)?
+        check_type(m.heap, name, args[i], s.params[i])?
+    }
+    if name == "map" || name.ends_with("_by") { return by_expression(mut m, name, args, d + 1)? }
+    apply(mut m.heap, name, args)?
+}
+
+/// The functions that evaluate an expression for each item.
+fn by_expression(mut m: jp.eval.Machine, name: str, args: Vec<u64>, d: u64) -> u64 fails { jp.fault.Fault } {
+    let mapping = name == "map"
+    let items = jp.value.items(m.heap, args[if mapping { 1u64 } else { 0u64 }])
+    let expression = args[if mapping { 0u64 } else { 1u64 }]
+    let .Expref(node) = m.heap.objs[expression] else { return jp.value.NULL }
+    if mapping {
+        let out: Vec<u64> = []
+        for item in items { out.push(m.visit(node, item, d + 2)?) }
+        return m.heap.add(.List(move out))
+    }
+    if items.is_empty() { return if name == "sort_by" { args[0] } else { jp.value.NULL } }
+    let allowed: Vec<str> = ["number", "string"]
+    if name == "sort_by" {
+        let first = m.visit(node, items[0], d + 2)?
+        let wanted = kind(jp.value.type_name(m.heap, first))
+        if wanted != "number" && wanted != "string" {
+            fail type_error(m.heap, name, items[0], wanted, ["string", "number"])
+        }
+        allowed = [wanted]
+    }
+    let keys: Vec<u64> = []
+    let best: u64 = 0
+    for i in 0..items.len() {
+        let key = m.visit(node, items[i], d + 3)?
+        let got = kind(jp.value.type_name(m.heap, key))
+        if !allowed.contains(got) { fail type_error(m.heap, name, key, got, allowed) }
+        keys.push(key)
+        if name == "sort_by" || i == 0 { continue }
+        if better(m.heap, key, keys[best], name == "max_by")? { best = i }
+    }
+    if name != "sort_by" { return items[best] }
+    let sorted = [items[i] for i in jp.sorting.order(m.heap, keys)?]
+    m.heap.add(.List(move sorted))
+}
+
+/// Whether x takes the place of the largest (or smallest) so far.
+fn better(h: jp.value.Heap, x: u64, best: u64, largest: bool) -> bool fails { jp.fault.Fault } {
+    let c = jp.eval.order(h, x, best)? ?? 0
+    if largest { c > 0 } else { c < 0 }
+}
+
+fn numbers(h: jp.value.Heap, list: u64) -> Vec<jp.number.Num> {
+    let out: Vec<jp.number.Num> = []
+    for r in jp.value.items(h, list) {
+        if jp.value.number(h, r) is .Some(n) { out.push(n.clone()) }
+    }
+    out
+}
+
+fn text_of(h: jp.value.Heap, r: u64) -> Vec<u32> {
+    match h.objs[r] { .Str(s) => s.clone(), _ => [] }
+}
+
+fn put_number(mut h: jp.value.Heap, move n: Option<jp.number.Num>, why: str) -> u64 fails { jp.fault.Fault } {
+    let .Some(x) = n else { fail crash(why) }
+    h.add(jp.value.from_num(move x))
+}
+
+fn matches(s: [u32], at: u64, part: [u32]) -> bool {
+    for i in 0..part.len() {
+        if s[at + i] != part[i] { return false }
+    }
+    true
+}
+
+/// The functions that need only their arguments, which have the right types.
+fn apply(mut h: jp.value.Heap, name: str, args: Vec<u64>) -> u64 fails { jp.fault.Fault } {
+    let a = args[0]
+    match name {
+        "abs" => put_number(mut h, .Some(jp.number.absolute(jp.value.number(h, a) ?? .Int(0))), "")?,
+        "ceil" => put_number(mut h, jp.number.round_up(jp.value.number(h, a) ?? .Int(0)), "cannot convert float to integer")?,
+        "floor" => put_number(mut h, jp.number.round_down(jp.value.number(h, a) ?? .Int(0)), "cannot convert float to integer")?,
+        "sum" => put_number(mut h, jp.number.sum(numbers(h, a)), "int too large to convert to float")?,
+        "avg" => {
+            let n = jp.value.list_len(h, a)
+            if n == 0 { return jp.value.NULL }
+            let .Some(total) = jp.number.sum(numbers(h, a)) else { fail crash("int too large to convert to float") }
+            let .Some(x) = jp.number.divide(total, n) else { fail crash("integer division result too large for a float") }
+            h.add(.Float(x))
+        }
+        "not_null" => {
+            for r in args { if r != jp.value.NULL { return r } }
+            jp.value.NULL
+        }
+        "to_array" => if jp.value.is_list(h, a) { a } else { h.add(.List([a])) },
+        "to_string" => {
+            if jp.value.is_str(h, a) { return a }
+            let out: Vec<u32> = []
+            let _depth = jp.render.render(h, a, .Compact, mut out)?
+            h.add(.Str(move out))
+        }
+        "to_number" => {
+            if jp.value.is_number(h, a) { return a }
+            let .Str(s) = h.objs[a] else {
+                if h.objs[a] is .Expref(_) { fail crash("int() argument must be a string or a real number, not '_Expression'") }
+                return jp.value.NULL
+            }
+            let .Some(n) = jp.number.from_text(s) else { return jp.value.NULL }
+            h.add(jp.value.from_num(move n))
+        }
+        "contains" => {
+            if jp.value.is_list(h, a) {
+                for r in jp.value.items(h, a) { if jp.value.same_or_equal(h, r, args[1]) { return jp.value.TRUE } }
+                return jp.value.FALSE
+            }
+            if !jp.value.is_str(h, args[1]) { fail crash("'in <string>' requires string as left operand") }
+            let s = text_of(h, a)
+            let part = text_of(h, args[1])
+            for at in 0..s.len() + 1 {
+                if at + part.len() > s.len() { break }
+                if matches(s, at, part) { return jp.value.TRUE }
+            }
+            jp.value.FALSE
+        }
+        "length" => {
+            let n = match h.objs[a] { .Str(s) => s.len(), .List(v) => v.len(), .Dict(d) => d.len(), _ => 0 }
+            h.add(.Int(n.to_i64()))
+        }
+        "starts_with" => {
+            let s = text_of(h, a)
+            let part = text_of(h, args[1])
+            jp.value.boolean(part.len() <= s.len() && matches(s, 0, part))
+        }
+        "ends_with" => {
+            let s = text_of(h, a)
+            let part = text_of(h, args[1])
+            jp.value.boolean(part.len() <= s.len() && matches(s, s.len() - part.len(), part))
+        }
+        "reverse" => {
+            if jp.value.is_str(h, a) {
+                let s = text_of(h, a)
+                let n = s.len()
+                return h.add(.Str([s[n - 1 - i] for i in 0..n]))
+            }
+            let v = jp.value.items(h, a)
+            let n = v.len()
+            h.add(.List([v[n - 1 - i] for i in 0..n]))
+        }
+        "join" => {
+            let between = text_of(h, a)
+            let out: Vec<u32> = []
+            let first = true
+            for r in jp.value.items(h, args[1]) {
+                if !first { jp.value.put_all(mut out, between) }
+                first = false
+                jp.value.put_all(mut out, text_of(h, r))
+            }
+            h.add(.Str(move out))
+        }
+        "max" => largest(h, a, true)?,
+        "min" => largest(h, a, false)?,
+        "sort" => {
+            let v = jp.value.items(h, a)
+            let sorted = [v[i] for i in jp.sorting.order(h, v)?]
+            h.add(.List(move sorted))
+        }
+        "merge" => jp.merging.merge(mut h, args)?,
+        "keys" => {
+            let names: Vec<Vec<u32>> = []
+            if h.objs[a] is .Dict(d) { names = d.keys_view().to_vec() }
+            let out: Vec<u64> = []
+            for k in names { out.push(jp.merging.key_object(mut h, k)) }
+            h.add(.List(move out))
+        }
+        "values" => {
+            let v = jp.value.dict_values(h, a)
+            h.add(.List(move v))
+        }
+        _ => {
+            // type
+            if h.objs[a] is .Expref(_) { return jp.value.NULL }
+            let name = kind(jp.value.type_name(h, a))
+            h.text(name)
+        }
+    }
+}
+
+fn largest(h: jp.value.Heap, list: u64, up: bool) -> u64 fails { jp.fault.Fault } {
+    let v = jp.value.items(h, list)
+    if v.is_empty() { return jp.value.NULL }
+    let best = v[0]
+    for r in v { if better(h, r, best, up)? { best = r } }
+    best
+}

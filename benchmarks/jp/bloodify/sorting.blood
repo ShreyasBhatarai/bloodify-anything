@@ -1,0 +1,86 @@
+namespace jp.sorting
+
+/// Python's sorted(): the places of `keys`, all numbers or all texts, in their new order.
+pub fn order(h: jp.value.Heap, keys: Vec<u64>) -> Vec<u64> fails { jp.fault.Fault } {
+    let places = [i for i in 0..keys.len()]
+    if has_nan(h, keys) { return with_nan(h, keys) }
+    places.sort_by({ (a: u64, b: u64) -> Ordering => compare(h, keys[a], keys[b]).cmp(0) })
+    places
+}
+
+fn compare(h: jp.value.Heap, x: u64, y: u64) -> i64 {
+    try { jp.eval.order(h, x, y)? ?? 0 } catch { _ => 0 }
+}
+
+fn has_nan(h: jp.value.Heap, keys: Vec<u64>) -> bool {
+    for k in keys {
+        if h.objs[k] is .Float(f) { if f != f { return true } }
+    }
+    false
+}
+
+/// NaN has no order, so the result depends on the steps of the sort. These are the steps of
+/// Python 3.14 for fewer than 64 items.
+// ponytail: longer lists with NaN need Python's merging too; add it if anyone sorts them.
+fn with_nan(h: jp.value.Heap, keys: Vec<u64>) -> Vec<u64> {
+    let v = [i for i in 0..keys.len()]
+    let n = first_run(h, keys, mut v)
+    for at in n..v.len() {
+        let pivot = v[at]
+        let lo: u64 = 0
+        let hi = at
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if less(h, keys, pivot, v[mid]) { hi = mid } else { lo = mid + 1 }
+        }
+        let i = at
+        while i > lo {
+            v[i] = v[i - 1]
+            i -= 1
+        }
+        v[lo] = pivot
+    }
+    v
+}
+
+fn less(h: jp.value.Heap, keys: Vec<u64>, a: u64, b: u64) -> bool { compare(h, keys[a], keys[b]) < 0 }
+
+fn reverse(mut v: Vec<u64>, from: u64, to: u64) {
+    let i = from
+    let j = to
+    while i + 1 < j {
+        j -= 1
+        let x = v[i]
+        v[i] = v[j]
+        v[j] = x
+        i += 1
+    }
+}
+
+/// Makes the start of the list ascending where it already has an order; returns how many items.
+fn first_run(h: jp.value.Heap, keys: Vec<u64>, mut v: Vec<u64>) -> u64 {
+    let n: u64 = 1
+    while n < v.len() && !less(h, keys, v[n], v[n - 1]) { n += 1 }
+    if n >= v.len() { return v.len() }
+    if n > 1 {
+        if less(h, keys, v[0], v[n - 1]) { return n }
+        reverse(mut v, 0, n)
+    }
+    n += 1
+    let equal: u64 = 0
+    while n < v.len() {
+        if less(h, keys, v[n], v[n - 1]) {
+            if equal > 0 { reverse(mut v, n - equal - 1, n) }
+            equal = 0
+        } else if less(h, keys, v[n - 1], v[n]) {
+            break
+        } else {
+            equal += 1
+        }
+        n += 1
+    }
+    if equal > 0 { reverse(mut v, n - equal - 1, n) }
+    reverse(mut v, 0, n)
+    while n < v.len() && !less(h, keys, v[n], v[n - 1]) { n += 1 }
+    n
+}

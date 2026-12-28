@@ -1,0 +1,52 @@
+namespace jp
+
+/// What the program prints for an expression, or why it does not.
+fn answer(expression: str, data: str) -> str {
+    let halves: u64 = 0
+    let text = try { search(jp.value.from_str(expression), jp.value.from_str(data))? } catch {
+        jp.fault.Fault.Report { text } => text,
+        jp.fault.Fault.Crash { why } => return "crash: $why",
+    }
+    jp.value.encode(text, mut halves).to_str() ?? "not text"
+}
+
+fn drawn(expression: str) -> str {
+    let halves: u64 = 0
+    let text = try { show_tree(jp.value.from_str(expression))? } catch { _ => return "refused" }
+    jp.value.encode(text, mut halves).to_str() ?? "not text"
+}
+
+test "selecting" {
+    assert answer("a.b[-1]", r#"{"a": {"b": [1, "é"]}}"#) == "\"é\"\n"
+    assert answer("[?v>`1`].k", r#"[{"k": "x", "v": 2}, {"k": "y", "v": 1.0}]"#) == "[\n    \"x\"\n]\n"
+    assert answer("sort_by(@, &n)[*].n | [0]", r#"[{"n": 3}, {"n": 1}]"#) == "1\n"
+    assert answer("{a: @}", "[]") == "{\n    \"a\": []\n}\n"
+    assert answer("to_string(@)", r#"{"é":[1.0,null]}"#) == "\"{\\\"\\\\u00e9\\\":[1.0,null]}\"\n"
+    assert answer("[::-1]", "[1, 2]") == "[\n    2,\n    1\n]\n"
+}
+
+test "messages" {
+    assert answer("a[", "{}") == "syntax-error: Invalid jmespath expression: Incomplete expression:\n\"a[\"\n   ^"
+    assert answer("a#", "{}") == "syntax-error: Bad jmespath expression: Unknown token #:\na#\n ^"
+    assert answer("abs('x')", "{}") == "invalid-type: In function abs(), invalid type for value: x, expected one of: ['number'], received: \"string\""
+    assert answer("abs()", "{}") == "invalid-arity: Expected 1 argument for function abs(), received 0"
+    assert answer("a b", "{}").starts_with("syntax-error: Unexpected token: b: Parse error at column 2, token \"b\" (UNQUOTED_IDENTIFIER)")
+    assert answer("@", "{").starts_with("crash")
+}
+
+test "syntax trees" {
+    assert drawn("a") == "{'children': [], 'type': 'field', 'value': 'a'}\n"
+    assert drawn("a.b") == "{'children': [{'children': [], 'type': 'field', 'value': 'a'},\n              {'children': [], 'type': 'field', 'value': 'b'}],\n 'type': 'subexpression'}\n"
+    assert drawn("a b") == "refused"
+}
+
+test "sorting with NaN follows Python's steps" {
+    assert answer("to_string(sort(@))", "[2, NaN, 1]") == "\"[2,NaN,1]\"\n"
+}
+
+test "options" {
+    assert jp.options.parse(["-fx", "a"]) is .Run { expression, file, ast } && expression == "a" && file == "x" && !ast
+    assert jp.options.parse(["--as", "--", "-h"]) is .Run { expression, ast, .. } && expression == "-h" && ast
+    assert jp.options.parse(["-hx"]) is .Stop { code, .. } && code == 0
+    assert jp.options.parse(["--f"]) is .Stop { err, .. } && err.ends_with("argument -f/--filename: expected one argument\n")
+}

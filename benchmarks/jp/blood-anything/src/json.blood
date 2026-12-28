@@ -1,0 +1,404 @@
+namespace jp
+
+/// How deep the original can nest arrays and objects: in the input, in a literal of the expression, and when
+/// `to_string` writes them (measured on the original with Python 3.13).
+pub const MAX_DATA_DEPTH: u64 = 9998
+pub const MAX_LITERAL_DEPTH: u64 = 9996
+const MAX_COMPACT_DEPTH: u64 = 9994
+
+/// Why text is not JSON. `Bad` is a `ValueError`, which the lexer catches; `Deep` is a `RecursionError`, which nothing catches.
+pub enum JsonErr {
+    Bad { why: str }
+    Deep
+}
+
+@derive(Copy)
+priv struct Reader {
+    at: u64
+    depth: u64
+    max_depth: u64
+}
+
+/// `json.loads`, which fails on more than `max_depth` levels.
+pub fn json_loads(s: [u8], max_depth: u64) -> V fails { JsonErr } {
+    let r = Reader { at: 0, depth: 0, max_depth }
+    skip_blank(s, mut r)
+    let v = read_value(s, mut r)?
+    skip_blank(s, mut r)
+    if r.at != s.len() {
+        fail JsonErr.Bad { why: "Extra data" }
+    }
+    v
+}
+
+priv fn skip_blank(s: [u8], mut r: Reader) {
+    while r.at < s.len() && (s[r.at] == ' ' || s[r.at] == '\t' || s[r.at] == '\n' || s[r.at] == '\r') {
+        r.at += 1
+    }
+}
+
+priv fn next_is(s: [u8], r: Reader, b: u8) -> bool {
+    r.at < s.len() && s[r.at] == b
+}
+
+priv fn take_word(s: [u8], mut r: Reader, word: str) -> bool {
+    let end = r.at + word.len()
+    if end <= s.len() && same_bytes(s[r.at..end], word) {
+        r.at = end
+        true
+    } else {
+        false
+    }
+}
+
+priv fn read_value(s: [u8], mut r: Reader) -> V fails { JsonErr } {
+    if next_is(s, r, '"') {
+        r.at += 1
+        return V.Str { s: read_string(s, mut r)? }
+    }
+    if next_is(s, r, '[') || next_is(s, r, '{') {
+        r.depth += 1
+        if r.depth > r.max_depth {
+            fail JsonErr.Deep
+        }
+        let v = if s[r.at] == '[' { read_array(s, mut r)? } else { read_object(s, mut r)? }
+        r.depth -= 1
+        return v
+    }
+    if take_word(s, mut r, "null") {
+        V.Null
+    } else if take_word(s, mut r, "true") {
+        V.Bool { b: true }
+    } else if take_word(s, mut r, "false") {
+        V.Bool { b: false }
+    } else if take_word(s, mut r, "NaN") {
+        V.Flt { x: std.f64.NAN }
+    } else if take_word(s, mut r, "Infinity") {
+        V.Flt { x: std.f64.INFINITY }
+    } else if take_word(s, mut r, "-Infinity") {
+        V.Flt { x: std.f64.NEG_INFINITY }
+    } else {
+        read_number(s, mut r)?
+    }
+}
+
+priv fn skip_digits(s: [u8], mut r: Reader) {
+    while r.at < s.len() && is_digit(s[r.at]) {
+        r.at += 1
+    }
+}
+
+priv fn read_number(s: [u8], mut r: Reader) -> V fails { JsonErr } {
+    let start = r.at
+    if next_is(s, r, '-') {
+        r.at += 1
+    }
+    if r.at >= s.len() || !is_digit(s[r.at]) {
+        fail JsonErr.Bad { why: "Expecting value" }
+    }
+    if s[r.at] == '0' {
+        r.at += 1
+    } else {
+        skip_digits(s, mut r)
+    }
+    let is_float = false
+    if r.at + 1 < s.len() && s[r.at] == '.' && is_digit(s[r.at + 1]) {
+        is_float = true
+        r.at += 1
+        skip_digits(s, mut r)
+    }
+    if r.at + 1 < s.len() && (s[r.at] == 'e' || s[r.at] == 'E') {
+        let from = if s[r.at + 1] == '-' || s[r.at + 1] == '+' { r.at + 2 } else { r.at + 1 }
+        if from < s.len() && is_digit(s[from]) {
+            is_float = true
+            r.at = from
+            skip_digits(s, mut r)
+        }
+    }
+    let t = s[start..r.at]
+    if is_float {
+        if parse_float(t) is .Some(x) {
+            return V.Flt { x }
+        }
+    } else if int_of_digits(t) is .Some(n) {
+        return V.Int { n: n.clone() }
+    }
+    fail JsonErr.Bad { why: "Exceeds the limit (4300 digits) for integer string conversion" }
+}
+
+priv fn read_array(s: [u8], mut r: Reader) -> V fails { JsonErr } {
+    r.at += 1
+    let items: Vec<V> = []
+    skip_blank(s, mut r)
+    if next_is(s, r, ']') {
+        r.at += 1
+        return V.Arr { items }
+    }
+    while true {
+        items.push(read_value(s, mut r)?)
+        skip_blank(s, mut r)
+        if next_is(s, r, ']') {
+            r.at += 1
+            break
+        }
+        if !next_is(s, r, ',') {
+            fail JsonErr.Bad { why: "Expecting ',' delimiter" }
+        }
+        r.at += 1
+        skip_blank(s, mut r)
+    }
+    V.Arr { items }
+}
+
+priv fn read_object(s: [u8], mut r: Reader) -> V fails { JsonErr } {
+    r.at += 1
+    // Room for two entries: the default size takes several times the memory for an input with many small objects.
+    let m = Map.with_capacity<Vec<u8>, V>(2)
+    skip_blank(s, mut r)
+    if next_is(s, r, '}') {
+        r.at += 1
+        return V.Obj { m }
+    }
+    while true {
+        if !next_is(s, r, '"') {
+            fail JsonErr.Bad { why: "Expecting property name enclosed in double quotes" }
+        }
+        r.at += 1
+        let key = read_string(s, mut r)?
+        skip_blank(s, mut r)
+        if !next_is(s, r, ':') {
+            fail JsonErr.Bad { why: "Expecting ':' delimiter" }
+        }
+        r.at += 1
+        skip_blank(s, mut r)
+        let v = read_value(s, mut r)?
+        m.insert(move key, move v)
+        skip_blank(s, mut r)
+        if next_is(s, r, '}') {
+            r.at += 1
+            break
+        }
+        if !next_is(s, r, ',') {
+            fail JsonErr.Bad { why: "Expecting ',' delimiter" }
+        }
+        r.at += 1
+        skip_blank(s, mut r)
+    }
+    V.Obj { m }
+}
+
+priv fn hex4(s: [u8], at: u64) -> Option<u32> {
+    if at + 4 > s.len() {
+        return .None
+    }
+    let v: u32 = 0
+    for b in s[at..at + 4] {
+        let d: u8 = if is_digit(b) { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+/// Reads a string whose opening quote is already taken.
+priv fn read_string(s: [u8], mut r: Reader) -> Vec<u8> fails { JsonErr } {
+    let out: Vec<u8> = []
+    while true {
+        let from = r.at
+        while r.at < s.len() && s[r.at] != '"' && s[r.at] != '\\' && s[r.at] >= 0x20 {
+            r.at += 1
+        }
+        out.push_bytes(s[from..r.at])
+        if r.at >= s.len() {
+            fail JsonErr.Bad { why: "Unterminated string starting at" }
+        }
+        let b = s[r.at]
+        r.at += 1
+        if b == '"' {
+            break
+        }
+        if b != '\\' {
+            fail JsonErr.Bad { why: "Invalid control character at" }
+        }
+        if r.at >= s.len() {
+            fail JsonErr.Bad { why: "Unterminated string starting at" }
+        }
+        let e = s[r.at]
+        r.at += 1
+        if e == '"' || e == '\\' || e == '/' {
+            out.push(e)
+        } else if e == 'b' {
+            out.push(8)
+        } else if e == 'f' {
+            out.push(12)
+        } else if e == 'n' {
+            out.push('\n')
+        } else if e == 'r' {
+            out.push('\r')
+        } else if e == 't' {
+            out.push('\t')
+        } else if e == 'u' {
+            let c = read_escape(s, mut r)?
+            push_char(mut out, c)
+        } else {
+            fail JsonErr.Bad { why: "Invalid \\escape" }
+        }
+    }
+    out
+}
+
+/// Reads the digits after `\u`, and the low half that follows a high surrogate.
+priv fn read_escape(s: [u8], mut r: Reader) -> u32 fails { JsonErr } {
+    let .Some(c) = hex4(s, r.at) else { fail JsonErr.Bad { why: "Invalid \\uXXXX escape" } }
+    r.at += 4
+    if c >= 0xd800 && c < 0xdc00 && r.at + 6 < s.len() && s[r.at] == '\\' && s[r.at + 1] == 'u' {
+        let .Some(low) = hex4(s, r.at + 2) else { fail JsonErr.Bad { why: "Invalid \\uXXXX escape" } }
+        if low >= 0xdc00 && low < 0xe000 {
+            r.at += 6
+            return 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+        }
+    }
+    c
+}
+
+/// How `json.dumps` writes: the two calls of the original.
+@derive(Copy, Eq)
+pub enum Style {
+    /// `indent=4, ensure_ascii=False`: the program's output.
+    Pretty
+    /// `separators=(',', ':'), default=str`: `to_string`.
+    Compact
+}
+
+/// `json.dumps(v)`.
+pub fn json_dumps(v: V, style: Style) -> Vec<u8> fails { Err } {
+    let out: Vec<u8> = []
+    write_value(mut out, v, style, 0)?
+    out
+}
+
+priv fn new_line(mut out: Vec<u8>, level: u64) {
+    out.push('\n')
+    for _ in 0..level {
+        out.push_str("    ")
+    }
+}
+
+priv fn write_value(mut out: Vec<u8>, v: V, style: Style, level: u64) fails { Err } {
+    let pretty = style == Style.Pretty
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { b } => out.push_str(if b { "true" } else { "false" }),
+        .Int { n } => out.push_str(int_text(n)?),
+        .Flt { x } => out.push_str(json_float(x)),
+        .Str { s } => write_string(mut out, s, !pretty),
+        .Arr { items } => {
+            if items.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            if !pretty && level >= MAX_COMPACT_DEPTH {
+                fail crash("RecursionError: maximum recursion depth exceeded while encoding a JSON object")
+            }
+            out.push('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                if pretty {
+                    new_line(mut out, level + 1)
+                }
+                write_value(mut out, items[i], style, level + 1)?
+            }
+            if pretty {
+                new_line(mut out, level)
+            }
+            out.push(']')
+        }
+        .Obj { m } => {
+            if m.is_empty() {
+                out.push_str("{}")
+                return
+            }
+            if !pretty && level >= MAX_COMPACT_DEPTH {
+                fail crash("RecursionError: maximum recursion depth exceeded while encoding a JSON object")
+            }
+            out.push('{')
+            let keys = m.keys_view()
+            let vals = m.values_view()
+            for i in 0..keys.len() {
+                if i > 0 {
+                    out.push(',')
+                }
+                if pretty {
+                    new_line(mut out, level + 1)
+                }
+                write_string(mut out, key_text(keys[i])?, !pretty)
+                out.push_str(if pretty { ": " } else { ":" })
+                write_value(mut out, vals[i], style, level + 1)?
+            }
+            if pretty {
+                new_line(mut out, level)
+            }
+            out.push('}')
+        }
+        .Expr { id, .. } => {
+            if pretty {
+                fail crash("TypeError: Object of type _Expression is not JSON serializable")
+            }
+            write_string(mut out, expr_text(id), true)
+        }
+    }
+}
+
+priv fn json_float(x: f64) -> str {
+    if x.is_nan() {
+        "NaN"
+    } else if x.is_infinite() {
+        if x > 0.0 { "Infinity" } else { "-Infinity" }
+    } else {
+        float_repr(x)
+    }
+}
+
+priv fn write_string(mut out: Vec<u8>, s: [u8], ascii: bool) {
+    out.push('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b >= 0x7f && ascii {
+            let at = char_at(s, i)
+            if at.c >= 0x10000 {
+                out.push_str("\\u")
+                push_hex(mut out, 0xd800 + ((at.c - 0x10000) >> 10), 4)
+                out.push_str("\\u")
+                push_hex(mut out, 0xdc00 + ((at.c - 0x10000) & 0x3ff), 4)
+            } else {
+                out.push_str("\\u")
+                push_hex(mut out, at.c, 4)
+            }
+            i = at.next
+            continue
+        }
+        if b == '"' || b == '\\' {
+            out.push('\\')
+            out.push(b)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b < 0x20 {
+            out.push_str("\\u")
+            push_hex(mut out, b.to_u32(), 4)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    out.push('"')
+}

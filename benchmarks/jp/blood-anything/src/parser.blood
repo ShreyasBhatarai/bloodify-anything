@@ -1,0 +1,401 @@
+namespace jp
+
+/// Tokens with at least this binding power continue a projection.
+const PROJECTION_STOP: u64 = 10
+
+/// `BINDING_POWER`.
+priv fn power(t: Tok) -> u64 {
+    match t {
+        .Pipe => 1,
+        .Or => 2,
+        .And => 3,
+        .Eq | .Gt | .Lt | .Gte | .Lte | .Ne => 5,
+        .Flatten => 9,
+        .Star => 20,
+        .Filter => 21,
+        .Dot => 40,
+        .Not => 45,
+        .Lbrace => 50,
+        .Lbracket => 55,
+        .Lparen => 60,
+        _ => 0,
+    }
+}
+
+/// `frames` is the number of Python frames that the original would have on its stack, so that an expression
+/// that is too deep for it fails here too.
+priv struct Parser {
+    toks: Vec<Token>
+    at: u64
+    expression: Vec<u8>
+    frames: u64
+}
+
+/// `Parser().parse(expression)`, called with `frames` Python frames on the stack.
+pub fn parse(expression: [u8], frames: u64) -> Node fails { Err } {
+    if expression.len() == 0 {
+        fail crash("EmptyExpressionError: Invalid JMESPath expression: cannot be empty.")
+    }
+    let p = Parser { toks: tokenize(expression)?, at: 0, expression: expression.to_vec(), frames: frames + 3 }
+    let parsed = p.expr(0)?
+    if p.current() != Tok.Eof {
+        let shown = py_str(p.toks[p.at].value)?
+        fail p.error(p.at, joined("Unexpected token: ", shown, ""))?
+    }
+    parsed
+}
+
+priv fn Parser.current(p: Parser) -> Tok {
+    p.toks[p.at].kind
+}
+
+priv fn Parser.lookahead(p: Parser, n: u64) -> Tok {
+    p.toks[p.at + n].kind
+}
+
+/// Fails when `n` more frames do not fit.
+priv fn Parser.room(p: Parser, n: u64) fails { Err } {
+    check_frames(p.frames + n)?
+}
+
+priv fn push_pointer(mut msg: Vec<u8>, expression: [u8], at: u64) {
+    msg.push_str("\"")
+    msg.push_bytes(expression)
+    msg.push_str("\"\n")
+    for _ in 0..at + 1 {
+        msg.push(' ')
+    }
+    msg.push('^')
+}
+
+/// The text of `ParseError` for the token at `index`.
+priv fn Parser.error(p: Parser, index: u64, reason: [u8]) -> Err fails { Err } {
+    p.error_at(index, p.toks[index].start, reason)?
+}
+
+priv fn Parser.error_at(p: Parser, index: u64, column: u64, reason: [u8]) -> Err fails { Err } {
+    let msg = reason.to_vec()
+    msg.push_str(": Parse error at column ")
+    msg.push_u64(column)
+    msg.push_str(", token \"")
+    msg.push_bytes(py_str(p.toks[index].value)?)
+    msg.push_str("\" (")
+    msg.push_str(std.text.upper(p.toks[index].kind.name()))
+    msg.push_str("), for expression:\n")
+    push_pointer(mut msg, p.expression, column)
+    Err { kind: ErrKind.Parse, msg }
+}
+
+/// The text of `IncompleteExpressionError`.
+priv fn Parser.incomplete(p: Parser) -> Err {
+    let msg = std.bytes.of_str("Invalid jmespath expression: Incomplete expression:\n")
+    push_pointer(mut msg, p.expression, char_len(p.expression))
+    Err { kind: ErrKind.Parse, msg }
+}
+
+/// `_raise_parse_error_for_token` for the current token.
+priv fn Parser.error_here(p: Parser, reason: str) -> Err fails { Err } {
+    p.error(p.at, reason)?
+}
+
+/// `_raise_parse_error_maybe_eof`.
+priv fn Parser.unexpected(p: Parser, wanted: str) -> Err fails { Err } {
+    if p.current() == Tok.Eof {
+        return p.incomplete()
+    }
+    let got = p.current().name()
+    p.error_here("Expecting: $wanted, got: $got")?
+}
+
+priv fn Parser.expect(mut p: Parser, t: Tok) fails { Err } {
+    if p.current() != t {
+        fail p.unexpected(t.name())?
+    }
+    p.at += 1
+}
+
+/// `_expression`. Enters with the caller's frames, as every method below does.
+priv fn Parser.expr(mut p: Parser, bp: u64) -> Node fails { Err } {
+    p.frames += 1
+    p.room(2)?
+    p.at += 1
+    let left = p.nud()?
+    while bp < power(p.current()) {
+        let t = p.current()
+        let known = match t {
+            .Dot | .Pipe | .Or | .And | .Lparen | .Filter | .Eq | .Ne | .Gt | .Gte | .Lt | .Lte | .Flatten | .Lbracket => true,
+            _ => false,
+        }
+        if !known {
+            fail p.error_here("invalid token")?
+        }
+        p.at += 1
+        left = p.led(t, move left)?
+    }
+    p.frames -= 1
+    left
+}
+
+/// The `_token_nud_*` methods: `p.at` is already past the token that starts the expression.
+priv fn Parser.nud(mut p: Parser) -> Node fails { Err } {
+    p.frames += 1
+    let index = p.at - 1
+    let out = match p.toks[index].kind {
+        .Literal => valued(Kind.Literal, p.toks[index].value.clone(), []),
+        .UnquotedIdentifier => valued(Kind.Field, p.toks[index].value.clone(), []),
+        .QuotedIdentifier => {
+            if p.current() == Tok.Lparen {
+                fail p.error_at(p.at, 0, "Quoted identifier not allowed for function names.")?
+            }
+            valued(Kind.Field, p.toks[index].value.clone(), [])
+        }
+        .Star => {
+            let right = if p.current() == Tok.Rbracket { identity() } else { p.projection_rhs(power(Tok.Star))? }
+            node(Kind.ValueProjection, [identity(), move right])
+        }
+        .Filter => p.filter(identity())?,
+        .Lbrace => p.multi_select_hash()?,
+        .Lparen => {
+            let inner = p.expr(0)?
+            p.expect(Tok.Rparen)?
+            inner
+        }
+        .Flatten => {
+            let left = node(Kind.Flatten, [identity()])
+            let right = p.projection_rhs(power(Tok.Flatten))?
+            node(Kind.Projection, [move left, move right])
+        }
+        .Not => node(Kind.NotExpression, [p.expr(power(Tok.Not))?]),
+        .Lbracket => {
+            if p.current() == Tok.Number || p.current() == Tok.Colon {
+                let right = p.index_expression()?
+                p.project_if_slice(identity(), move right)?
+            } else if p.current() == Tok.Star && p.lookahead(1) == Tok.Rbracket {
+                p.at += 2
+                let right = p.projection_rhs(power(Tok.Star))?
+                node(Kind.Projection, [identity(), move right])
+            } else {
+                p.multi_select_list()?
+            }
+        }
+        .Current => node(Kind.Current, []),
+        .Expref => node(Kind.Expref, [p.expr(power(Tok.Expref))?]),
+        .Eof => fail p.incomplete(),
+        _ => fail p.error(index, "invalid token")?,
+    }
+    p.frames -= 1
+    out
+}
+
+/// The `_token_led_*` methods: `p.at` is already past the token `t`.
+priv fn Parser.led(mut p: Parser, t: Tok, move left: Node) -> Node fails { Err } {
+    p.frames += 1
+    let out = match t {
+        .Dot => {
+            if p.current() == Tok.Star {
+                p.at += 1
+                let right = p.projection_rhs(power(Tok.Dot))?
+                node(Kind.ValueProjection, [move left, move right])
+            } else {
+                let right = p.dot_rhs(power(Tok.Dot))?
+                if left.kind == Kind.Subexpression {
+                    left.children.push(move right)
+                    move left
+                } else {
+                    node(Kind.Subexpression, [move left, move right])
+                }
+            }
+        }
+        .Pipe => p.binary(Kind.Pipe, t, move left)?,
+        .Or => p.binary(Kind.OrExpression, t, move left)?,
+        .And => p.binary(Kind.AndExpression, t, move left)?,
+        .Lparen => p.function_call(move left)?,
+        .Filter => p.filter_body(move left)?,
+        .Flatten => {
+            let right = p.projection_rhs(power(Tok.Flatten))?
+            node(Kind.Projection, [node(Kind.Flatten, [move left]), move right])
+        }
+        .Lbracket => {
+            if p.current() == Tok.Number || p.current() == Tok.Colon {
+                let right = p.index_expression()?
+                if left.kind == Kind.IndexExpression {
+                    left.children.push(move right)
+                    move left
+                } else {
+                    p.project_if_slice(move left, move right)?
+                }
+            } else {
+                p.expect(Tok.Star)?
+                p.expect(Tok.Rbracket)?
+                let right = p.projection_rhs(power(Tok.Star))?
+                node(Kind.Projection, [move left, move right])
+            }
+        }
+        // The comparators, whose names are the tokens' names; `expr` lets no other token through.
+        _ => {
+            p.frames += 1
+            let right = p.expr(power(t))?
+            p.frames -= 1
+            valued(Kind.Comparator, text(t.name()), [move left, move right])
+        }
+    }
+    p.frames -= 1
+    out
+}
+
+priv fn Parser.binary(mut p: Parser, kind: Kind, t: Tok, move left: Node) -> Node fails { Err } {
+    let right = p.expr(power(t))?
+    node(kind, [move left, move right])
+}
+
+priv fn Parser.function_call(mut p: Parser, move left: Node) -> Node fails { Err } {
+    if left.kind != Kind.Field {
+        // The token before the parenthesis, which may be only the last one of the expression that is called.
+        let index = p.at - 2
+        let shown = py_str(p.toks[index].value)?
+        fail p.error(index, joined("Invalid function name '", shown, "'"))?
+    }
+    let args: Vec<Node> = []
+    while p.current() != Tok.Rparen {
+        args.push(p.expr(0)?)
+        if p.current() == Tok.Comma {
+            p.at += 1
+        }
+    }
+    p.at += 1
+    valued(Kind.FunctionExpression, left.value.clone() ?? V.Null, move args)
+}
+
+/// `_token_nud_filter`: one frame more than `_token_led_filter`.
+priv fn Parser.filter(mut p: Parser, move left: Node) -> Node fails { Err } {
+    p.frames += 1
+    let out = p.filter_body(move left)?
+    p.frames -= 1
+    out
+}
+
+priv fn Parser.filter_body(mut p: Parser, move left: Node) -> Node fails { Err } {
+    let condition = p.expr(0)?
+    p.expect(Tok.Rbracket)?
+    let right = if p.current() == Tok.Flatten { identity() } else { p.projection_rhs(power(Tok.Filter))? }
+    node(Kind.FilterProjection, [move left, move right, move condition])
+}
+
+priv fn Parser.index_expression(mut p: Parser) -> Node fails { Err } {
+    if p.current() == Tok.Colon || p.lookahead(1) == Tok.Colon {
+        return p.slice_expression()?
+    }
+    let out = valued(Kind.Index, p.toks[p.at].value.clone(), [])
+    p.at += 1
+    p.expect(Tok.Rbracket)?
+    out
+}
+
+priv fn Parser.slice_expression(mut p: Parser) -> Node fails { Err } {
+    let parts: Vec<V> = [V.Null, V.Null, V.Null]
+    let index: u64 = 0
+    while p.current() != Tok.Rbracket && index < 3 {
+        if p.current() == Tok.Colon {
+            index += 1
+            if index == 3 {
+                fail p.error_here("syntax error")?
+            }
+        } else if p.current() == Tok.Number {
+            parts[index] = p.toks[p.at].value.clone()
+        } else {
+            fail p.error_here("syntax error")?
+        }
+        p.at += 1
+    }
+    p.expect(Tok.Rbracket)?
+    Node { kind: Kind.Slice, children: [], value: .None, parts }
+}
+
+priv fn Parser.project_if_slice(mut p: Parser, move left: Node, move right: Node) -> Node fails { Err } {
+    let is_slice = right.kind == Kind.Slice
+    let indexed = node(Kind.IndexExpression, [move left, move right])
+    if !is_slice {
+        return indexed
+    }
+    p.frames += 1
+    let rhs = p.projection_rhs(power(Tok.Star))?
+    p.frames -= 1
+    node(Kind.Projection, [move indexed, move rhs])
+}
+
+priv fn Parser.multi_select_list(mut p: Parser) -> Node fails { Err } {
+    p.frames += 1
+    let items: Vec<Node> = []
+    while true {
+        items.push(p.expr(0)?)
+        if p.current() == Tok.Rbracket {
+            break
+        }
+        p.expect(Tok.Comma)?
+    }
+    p.at += 1
+    p.frames -= 1
+    node(Kind.MultiSelectList, move items)
+}
+
+priv fn Parser.multi_select_hash(mut p: Parser) -> Node fails { Err } {
+    p.frames += 1
+    let pairs: Vec<Node> = []
+    while true {
+        if p.current() != Tok.QuotedIdentifier && p.current() != Tok.UnquotedIdentifier {
+            fail p.unexpected("['quoted_identifier', 'unquoted_identifier']")?
+        }
+        let key = p.toks[p.at].value.clone()
+        p.at += 1
+        p.expect(Tok.Colon)?
+        let value = p.expr(0)?
+        pairs.push(valued(Kind.KeyValPair, move key, [move value]))
+        // As in the original, the next pair may follow without a comma.
+        if p.current() == Tok.Comma {
+            p.at += 1
+        } else if p.current() == Tok.Rbrace {
+            p.at += 1
+            break
+        }
+    }
+    p.frames -= 1
+    node(Kind.MultiSelectDict, move pairs)
+}
+
+priv fn Parser.projection_rhs(mut p: Parser, bp: u64) -> Node fails { Err } {
+    if power(p.current()) < PROJECTION_STOP {
+        return identity()
+    }
+    p.frames += 1
+    let out = match p.current() {
+        .Lbracket | .Filter => p.expr(bp)?,
+        .Dot => {
+            p.at += 1
+            p.dot_rhs(bp)?
+        }
+        _ => fail p.error_here("syntax error")?,
+    }
+    p.frames -= 1
+    out
+}
+
+priv fn Parser.dot_rhs(mut p: Parser, bp: u64) -> Node fails { Err } {
+    p.frames += 1
+    let out = match p.current() {
+        .QuotedIdentifier | .UnquotedIdentifier | .Star => p.expr(bp)?,
+        .Lbracket => {
+            p.at += 1
+            p.multi_select_list()?
+        }
+        .Lbrace => {
+            p.at += 1
+            p.multi_select_hash()?
+        }
+        t => {
+            let got = t.name()
+            fail p.error_here("Expecting: ['quoted_identifier', 'unquoted_identifier', 'lbracket', 'lbrace'], got: $got")?
+        }
+    }
+    p.frames -= 1
+    out
+}

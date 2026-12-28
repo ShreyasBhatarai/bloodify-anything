@@ -1,0 +1,208 @@
+namespace jp.options
+
+/// What the arguments ask for: a run, or a message and an exit code.
+pub enum Command {
+    Run { expression: str, file: str, ast: bool },
+    Stop { code: u8, out: str, err: str },
+}
+
+@derive(Copy, Eq) enum Action { Help, File, Ast, Unknown }
+
+/// One reading of an argument as an option. `sep` is what stands before the value: "=" or nothing.
+struct Match { action: Action, name: str, sep: str, value: Option<str> }
+
+struct Refusal { text: str }
+
+const USAGE: str = "usage: jp.py [-h] [-f FILENAME] [--ast] expression\n"
+
+fn help_text() -> str {
+    let out = USAGE.clone()
+    out.push("\npositional arguments:\n  expression\n\noptions:\n")
+    out.push("  -h, --help            show this help message and exit\n")
+    out.push("  -f, --filename FILENAME\n")
+    out.push("                        The filename containing the input data. If a filename\n")
+    out.push("                        is not given then data is read from stdin.\n")
+    out.push("  --ast                 Pretty print the AST, do not search the data.\n")
+    out
+}
+
+fn names() -> Vec<(str, Action)> {
+    [("-h", .Help), ("--help", .Help), ("-f", .File), ("--filename", .File), ("--ast", .Ast)]
+}
+
+fn exact(name: str) -> Option<Action> {
+    for (n, a) in names() { if n == name { return .Some(a) } }
+    .None
+}
+
+fn refuse(action: Action, why: str) -> Refusal {
+    let name = match action { .Help => "-h/--help", .File => "-f/--filename", _ => "--ast" }
+    Refusal { text: "argument $name: $why" }
+}
+
+/// `ignored explicit argument 'x'`, with x as Python's repr shows it.
+fn ignored(action: Action, value: str) -> Refusal {
+    let shown: Vec<u32> = []
+    jp.render.quote_python(jp.value.from_str(value), mut shown)
+    let text = ""
+    for c in shown { text.push_scalar(c) }
+    refuse(action, "ignored explicit argument $text")
+}
+
+/// The ways an argument can be an option. `.None` if it is a positional argument.
+fn read_option(arg: str) -> Option<Vec<Match>> {
+    if !arg.starts_with("-") { return .None }
+    if exact(arg) is .Some(action) { return .Some([Match { action, name: arg.clone(), sep: "", value: .None }]) }
+    if arg.len() == 1 { return .None }
+    let head = arg.clone()
+    let value: Option<str> = .None
+    let cut = arg.find("=") ?? arg.len()
+    if cut < arg.len() {
+        head = arg[0..cut].clone()
+        value = .Some(arg[cut + 1..arg.len()].clone())
+        if exact(head) is .Some(action) { return .Some([Match { action, name: head, sep: "=", value }]) }
+    }
+    let found: Vec<Match> = []
+    let sep = if value.is_some() { "=" } else { "" }
+    let short = !arg.starts_with("--")
+    // The first two characters, of which the second need not be ASCII.
+    let two: u64 = 2
+    while two < arg.len() && !arg.is_char_boundary(two) { two += 1 }
+    for (name, action) in names() {
+        if short && name == arg[0..two] {
+            found.push(Match { action, name: name.clone(), sep: "", value: .Some(arg[two..arg.len()].clone()) })
+        } else if name.starts_with(head) {
+            found.push(Match { action, name: name.clone(), sep: sep.clone(), value: value.clone() })
+        }
+    }
+    if !found.is_empty() { return .Some(found) }
+    if like_number(arg) || arg.contains(" ") { return .None }
+    .Some([Match { action: .Unknown, name: arg.clone(), sep: "", value: .None }])
+}
+
+/// Python's pattern -\.?\d at the start of the argument.
+fn like_number(arg: str) -> bool {
+    let at: u64 = 1
+    if arg.byte(at) == '.' { at += 1 }
+    for c: u32 in arg[at..arg.len()].chars() { return (c >= 48 && c <= 57) || jp.unicode.digit(c).is_some() }
+    false
+}
+
+/// Python's argparse, for the options of jp.py.
+pub fn parse(args: Vec<str>) -> Command {
+    try { read(args)? } catch {
+        Refusal { text } => .Stop { code: 2, out: "", err: "${USAGE}jp.py: error: $text\n" },
+    }
+}
+
+fn read(args: Vec<str>) -> Command fails { Refusal } {
+    // Each argument is an option (O), a value (A) or the first "--" (-).
+    let options: Vec<Option<Vec<Match>>> = []
+    let shape = ""
+    let last_option: i64 = -1
+    for i in 0..args.len() {
+        if shape.contains("-") {
+            options.push(.None)
+            shape.push("A")
+        } else if args[i] == "--" {
+            options.push(.None)
+            shape.push("-")
+        } else {
+            let found = read_option(args[i])
+            shape.push(if found.is_some() { "O" } else { "A" })
+            if found.is_some() { last_option = i.to_i64() }
+            options.push(move found)
+        }
+    }
+    let expression: Option<str> = .None
+    let file = ""
+    let ast = false
+    let extras: Vec<str> = []
+    let at: u64 = 0
+    while at.to_i64() <= last_option {
+        if options[at].is_none() {
+            let end = take_expression(args, shape, at, mut expression)
+            if end > at {
+                at = end
+                continue
+            }
+            while options[at].is_none() {
+                extras.push(args[at].clone())
+                at += 1
+            }
+        }
+        let .Some(found) = options[at].clone() else { break }
+        if found.len() > 1 {
+            let all = std.text.join([m.name.clone() for m in found], ", ")
+            fail Refusal { text: "ambiguous option: ${args[at]} could match $all" }
+        }
+        let action = found[0].action
+        let name = found[0].name.clone()
+        let sep = found[0].sep.clone()
+        let value = found[0].value.clone()
+        if action == .Unknown {
+            extras.push(args[at].clone())
+            at += 1
+            continue
+        }
+        // Short options can share one argument, as in -hf. They take effect after all are read.
+        let help = false
+        while true {
+            if action == .File {
+                if value is .Some(v) {
+                    file = v.clone()
+                } else {
+                    at += 1
+                    if at >= args.len() || shape.byte(at) != 'A' { fail refuse(action, "expected one argument") }
+                    file = args[at].clone()
+                }
+                break
+            }
+            if action == .Help { help = true } else { ast = true }
+            let .Some(v) = value else { break }
+            if name.starts_with("--") || v.is_empty() || sep == "=" || v.starts_with("-") { fail ignored(action, v) }
+            let size: u64 = 1
+            while !v.is_char_boundary(size) { size += 1 }
+            name = "-${v[0..size]}"
+            let .Some(next) = exact(name) else {
+                extras.push("-$v")
+                break
+            }
+            action = next
+            let rest = v[size..v.len()].clone()
+            if rest.is_empty() {
+                sep = ""
+                value = .None
+            } else if rest.starts_with("=") {
+                sep = "="
+                value = .Some(rest[1..rest.len()].clone())
+            } else {
+                sep = ""
+                value = .Some(rest)
+            }
+        }
+        if help { return .Stop { code: 0, out: help_text(), err: "" } }
+        at += 1
+    }
+    at = take_expression(args, shape, at, mut expression)
+    while at < args.len() {
+        extras.push(args[at].clone())
+        at += 1
+    }
+    let .Some(text) = expression else { fail Refusal { text: "the following arguments are required: expression" } }
+    if !extras.is_empty() { fail Refusal { text: "unrecognized arguments: ${std.text.join(extras, " ")}" } }
+    .Run { expression: text, file, ast }
+}
+
+/// Takes the expression at `at` if it is still missing, with a "--" before or after it.
+/// Returns where to go on.
+fn take_expression(args: Vec<str>, shape: str, at: u64, mut expression: Option<str>) -> u64 {
+    if expression.is_some() { return at }
+    let i = at
+    if i < args.len() && shape.byte(i) == '-' { i += 1 }
+    if i >= args.len() || shape.byte(i) != 'A' { return at }
+    expression = .Some(args[i].clone())
+    i += 1
+    if i < args.len() && shape.byte(i) == '-' { i += 1 }
+    i
+}

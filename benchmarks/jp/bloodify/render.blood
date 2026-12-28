@@ -1,0 +1,193 @@
+namespace jp.render
+
+/// The ways an object is written as text.
+/// `Pretty`: json.dumps(x, indent=4, ensure_ascii=False).
+/// `Compact`: json.dumps(x, separators=(",", ":"), default=str).
+/// `Repr`: repr(x). `Sorted`: the same with the keys of each dict in order, as pprint does.
+@derive(Copy, Eq) pub enum Style { Pretty, Compact, Repr, Sorted }
+
+struct Frame { list: bool, keys: Vec<Vec<u32>>, refs: Vec<u64>, next: u64 }
+
+/// Python 3.14 on the Mac that the original was recorded on gives up at these depths.
+const MAX_JSON_DEPTH: u64 = 100000
+const MAX_REPR_DEPTH: u64 = 100000
+
+fn crash(why: str) -> jp.fault.Fault { jp.fault.Fault.Crash { why: why.clone() } }
+
+/// Appends the text of the object to `out`. Returns how deep its lists and dicts are nested.
+pub fn render(h: jp.value.Heap, r: u64, style: Style, mut out: Vec<u32>) -> u64 fails { jp.fault.Fault } {
+    let json = style == .Pretty || style == .Compact
+    let limit = if json { MAX_JSON_DEPTH } else { MAX_REPR_DEPTH }
+    let stack: Vec<Frame> = []
+    let now = r
+    let deepest: u64 = 0
+    while true {
+        if jp.value.is_list(h, now) || jp.value.is_dict(h, now) {
+            if stack.len() >= limit { fail crash("maximum recursion depth exceeded") }
+            let f = open(h, now, style)
+            if f.refs.is_empty() {
+                jp.value.put(mut out, if f.list { "[]" } else { "{}" })
+            } else {
+                out.push(if f.list { 91 } else { 123 })
+                stack.push(move f)
+                deepest = std.num.max(deepest, stack.len())
+            }
+        } else {
+            scalar(h, now, style, mut out)?
+        }
+        // Move on to the next item, closing the containers that have none left.
+        while true {
+            if stack.is_empty() { return deepest }
+            let last = stack.len() - 1
+            if stack[last].next < stack[last].refs.len() { break }
+            let list = stack[last].list
+            stack.truncate(last)
+            if style == .Pretty { new_line(mut out, stack.len()) }
+            out.push(if list { 93 } else { 125 })
+        }
+        let depth = stack.len()
+        let at = stack[depth - 1].next
+        stack[depth - 1].next = at + 1
+        if at > 0 { jp.value.put(mut out, if json { "," } else { ", " }) }
+        if style == .Pretty { new_line(mut out, depth) }
+        if !stack[depth - 1].list {
+            text(stack[depth - 1].keys[at], style, mut out)
+            jp.value.put(mut out, if style == .Compact { ":" } else { ": " })
+        }
+        now = stack[depth - 1].refs[at]
+    }
+    deepest
+}
+
+fn new_line(mut out: Vec<u32>, depth: u64) {
+    out.push(10)
+    for _i in 0..depth * 4 { out.push(32) }
+}
+
+fn open(h: jp.value.Heap, r: u64, style: Style) -> Frame {
+    if h.objs[r] is .Dict(m) {
+        let keys = m.keys_view().to_vec()
+        if style == .Sorted { sort_keys(mut keys) }
+        let refs = [m.lookup(k) ?? jp.value.NULL for k in keys]
+        return Frame { list: false, keys, refs, next: 0 }
+    }
+    Frame { list: true, keys: [], refs: jp.value.items(h, r), next: 0 }
+}
+
+pub fn sort_keys(mut keys: Vec<Vec<u32>>) {
+    keys.sort_by({ (a: Vec<u32>, b: Vec<u32>) -> Ordering => jp.value.compare_text(a, b).cmp(0) })
+}
+
+fn text(s: [u32], style: Style, mut out: Vec<u32>) {
+    if !s.is_empty() && s[0] == jp.merging.MARK {
+        jp.value.put(mut out, jp.merging.show_key(s, style == .Pretty || style == .Compact))
+        return
+    }
+    match style {
+        .Pretty => quote_json(s, false, mut out),
+        .Compact => quote_json(s, true, mut out),
+        _ => quote_python(s, mut out),
+    }
+}
+
+fn scalar(h: jp.value.Heap, r: u64, style: Style, mut out: Vec<u32>) -> () fails { jp.fault.Fault } {
+    let json = style == .Pretty || style == .Compact
+    match h.objs[r] {
+        .Null => jp.value.put(mut out, if json { "null" } else { "None" }),
+        .Bool(b) => jp.value.put(mut out, if json { if b { "true" } else { "false" } } else if b { "True" } else { "False" }),
+        .Str(s) => text(s, style, mut out),
+        .Expref(_) => {
+            // Python prints the object's address, which is different in every run.
+            let name = "<jmespath.visitor._Expression object at 0x7f0000000000>"
+            if style == .Pretty { fail crash("Object of type _Expression is not JSON serializable") }
+            if style == .Compact { text(jp.value.from_str(name), style, mut out) } else { jp.value.put(mut out, name) }
+        }
+        _ => {
+            let .Some(n) = jp.value.number(h, r) else { return }
+            let .Some(s) = jp.number.show(n) else { fail crash("Exceeds the limit (4300 digits) for integer string conversion") }
+            let named = if !json { s } else if s == "nan" { "NaN" } else if s == "inf" { "Infinity" }
+                else if s == "-inf" { "-Infinity" } else { s }
+            jp.value.put(mut out, named)
+        }
+    }
+}
+
+fn put_hex(mut out: Vec<u32>, c: u32, digits: u32) {
+    for k in 1..=digits { out.push(jp.value.hex((c >> ((digits - k) * 4)) & 15).to_u32()) }
+}
+
+fn quote_json(s: [u32], ascii: bool, mut out: Vec<u32>) {
+    out.push('"')
+    for c in s {
+        if c == '"' || c == '\\' {
+            out.push('\\')
+            out.push(c)
+        } else if c == 10 {
+            jp.value.put(mut out, "\\n")
+        } else if c == 13 {
+            jp.value.put(mut out, "\\r")
+        } else if c == 9 {
+            jp.value.put(mut out, "\\t")
+        } else if c == 12 {
+            jp.value.put(mut out, "\\f")
+        } else if c == 8 {
+            jp.value.put(mut out, "\\b")
+        } else if c >= 32 && (c < 127 || !ascii) {
+            out.push(c)
+        } else if c >= 0x10000 {
+            jp.value.put(mut out, "\\u")
+            put_hex(mut out, 0xd800 + ((c - 0x10000) >> 10), 4)
+            jp.value.put(mut out, "\\u")
+            put_hex(mut out, 0xdc00 + ((c - 0x10000) & 0x3ff), 4)
+        } else {
+            jp.value.put(mut out, "\\u")
+            put_hex(mut out, c, 4)
+        }
+    }
+    out.push('"')
+}
+
+/// Python's repr of a string.
+pub fn quote_python(s: [u32], mut out: Vec<u32>) {
+    let single = false
+    let double = false
+    for c in s {
+        if c == '\'' { single = true }
+        if c == '"' { double = true }
+    }
+    let quote: u32 = if single && !double { '"' } else { '\'' }
+    out.push(quote)
+    for c in s {
+        if c == quote || c == '\\' {
+            out.push('\\')
+            out.push(c)
+        } else if c == 10 {
+            jp.value.put(mut out, "\\n")
+        } else if c == 13 {
+            jp.value.put(mut out, "\\r")
+        } else if c == 9 {
+            jp.value.put(mut out, "\\t")
+        } else if jp.unicode.is_printable(c) {
+            out.push(c)
+        } else if c < 0x100 {
+            jp.value.put(mut out, "\\x")
+            put_hex(mut out, c, 2)
+        } else if c < 0x10000 {
+            jp.value.put(mut out, "\\u")
+            put_hex(mut out, c, 4)
+        } else {
+            jp.value.put(mut out, "\\U")
+            put_hex(mut out, c, 8)
+        }
+    }
+    out.push(quote)
+}
+
+/// Python's str(x): text as it is, and repr for the rest.
+pub fn plain(h: jp.value.Heap, r: u64, mut out: Vec<u32>) -> () fails { jp.fault.Fault } {
+    if h.objs[r] is .Str(s) {
+        jp.value.put_all(mut out, s)
+    } else {
+        let _depth = render(h, r, .Repr, mut out)?
+    }
+}

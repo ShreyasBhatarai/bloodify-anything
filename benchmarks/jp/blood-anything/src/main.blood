@@ -1,0 +1,121 @@
+namespace jp
+
+/// Whether Python decodes standard input and encodes standard output with `surrogateescape`: it does in the
+/// `C`, `POSIX` and `C.UTF-8` locales, and in UTF-8 mode.
+priv fn escapes_bytes() -> bool needs { std.sys.Env } {
+    let locale = ""
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        locale = std.os.env(name) ?? ""
+        if !locale.is_empty() {
+            break
+        }
+    }
+    let mode = std.os.env("PYTHONUTF8") ?? ""
+    let plain: Vec<str> = ["", "C", "POSIX", "C.UTF-8", "C.utf8", "UTF-8"]
+    mode == "1" || plain.contains(locale)
+}
+
+/// The width that `argparse` gives its texts: `COLUMNS`, else 80.
+priv fn terminal_columns() -> i64 needs { std.sys.Env } {
+    let ignored: u64 = 0
+    match number_of_text(std.os.env("COLUMNS") ?? "", mut ignored) {
+        .Int { n } => {
+            let columns = n.to_i64_checked() ?? 1_000_000
+            if columns > 0 { columns } else { 80 }
+        }
+        _ => 80,
+    }
+}
+
+priv fn read_input(filename: Option<Vec<u8>>, escape: bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Err } {
+    if filename is .Some(name) {
+        if !name.is_empty() {
+            let path = encode(name, true)?
+            let raw = std.sys.Fs.read_os(std.path.OsPath.from_bytes(path)) catch {
+                std.sys.IoError { .. } => fail Err { kind: ErrKind.Crash, msg: joined("cannot read the file: ", name, "") }
+            }
+            return decode(raw, false)?
+        }
+    }
+    let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { .. } => fail crash("cannot read standard input") }
+    decode(raw, escape)?
+}
+
+/// What the program prints on standard output.
+priv fn answer(expression: [u8], filename: Option<Vec<u8>>, ast: bool, escape: bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Err } {
+    // Two Python frames are on the stack in the original's `main`.
+    let out = if ast {
+        pformat(node_dict(parse(expression, 3)?), 2)?
+    } else {
+        let input = read_input(filename, escape)?
+        let data = try { json_loads(input, MAX_DATA_DEPTH)? } catch {
+            JsonErr.Deep => fail crash("RecursionError: maximum recursion depth exceeded while decoding JSON"),
+            JsonErr.Bad { why } => fail crash("the input is not valid JSON: $why"),
+        }
+        json_dumps(search(parse(expression, 3)?, data, 3)?, Style.Pretty)?
+    }
+    out.push('\n')
+    encode(out, escape)?
+}
+
+/// The text before the message on standard error.
+priv fn label(kind: ErrKind) -> str {
+    match kind {
+        .Arity => "invalid-arity: ",
+        .Type => "invalid-type: ",
+        .Unknown => "unknown-function: ",
+        .Parse => "syntax-error: ",
+        .Crash => "jp.py: fatal: ",
+    }
+}
+
+priv fn complain(before: str, msg: [u8]) needs { std.sys.Stdio } {
+    let line = std.bytes.of_str(before)
+    line.push_bytes(encode_err(msg))
+    line.push('\n')
+    // The exit code tells the rest when standard error is closed.
+    std.sys.Stdio.write_err_bytes(line) ?? ()
+}
+
+/// Writes the program's output and returns its exit code, 120 when Python could not flush it.
+priv fn finish(out: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            complain("jp.py: fatal: ", "cannot write standard output")
+            120
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<Vec<u8>> = []
+    for raw in std.os.args_bytes() {
+        args.push(decode(raw, true) ?? [])
+    }
+    let command = try { parse_args(args)? } catch {
+        Err { msg, .. } => {
+            complain("${usage(terminal_columns())}jp.py: error: ", msg)
+            return 2
+        }
+    }
+    match command {
+        .Help => finish(help(terminal_columns())),
+        .Run { expression, filename, ast } => {
+            try { finish(answer(expression, filename, ast, escapes_bytes())?) } catch {
+                Err { kind, msg } => {
+                    // With `--ast`, the original catches none of its own errors.
+                    complain(if ast { "jp.py: fatal: " } else { label(kind) }, msg)
+                    1
+                }
+            }
+        }
+    }
+}
+
+/// `jp.py [-h] [-f FILENAME] [--ast] expression`
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run() }
+}

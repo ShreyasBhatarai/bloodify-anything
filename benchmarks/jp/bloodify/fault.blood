@@ -1,0 +1,13 @@
+namespace jp.fault
+
+/// Why the program ends early. `Report` is a message the original prints itself;
+/// `Crash` stands for a Python traceback.
+pub enum Fault { Report { text: Vec<u32> }, Crash { why: str } }
+
+/// Python 3.14 stops at this many nested calls.
+const MAX_CALLS: u64 = 1000
+
+/// Ends the program where the original's calls would nest too deeply.
+pub fn check_depth(calls: u64) -> () fails { Fault } {
+    if calls > MAX_CALLS { fail Fault.Crash { why: "maximum recursion depth exceeded" } }
+}

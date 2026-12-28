@@ -1,0 +1,145 @@
+namespace jp
+
+/// A JSON value, or the expression reference (`&expr`) that the interpreter passes to functions.
+/// Text is UTF-8 that may also hold lone surrogates, as a Python `str` does.
+pub enum V {
+    Null
+    Bool { b: bool }
+    Int { n: std.bigint.BigInt }
+    Flt { x: f64 }
+    Str { s: Vec<u8> }
+    Arr { items: Vec<V> }
+    /// `keys.blood` says how a key that is not a string is stored.
+    Obj { m: Map<Vec<u8>, V> }
+    Expr { node: Vec<Node>, id: u64 }
+}
+
+/// Which handler of the original's `main` catches the error; `Crash` ends it with a traceback.
+@derive(Copy, Eq)
+pub enum ErrKind { Arity, Type, Unknown, Parse, Crash }
+
+/// An error of the original, with the text it prints.
+pub struct Err {
+    kind: ErrKind
+    msg: Vec<u8>
+}
+
+/// An error that the original does not catch.
+pub fn crash(text: str) -> Err {
+    Err { kind: ErrKind.Crash, msg: std.bytes.of_str(text) }
+}
+
+/// The most Python frames the original can have on its stack.
+pub const MAX_FRAMES: u64 = 1000
+
+/// Fails where Python raises `RecursionError`.
+pub fn check_frames(depth: u64) fails { Err } {
+    if depth > MAX_FRAMES {
+        fail crash("RecursionError: maximum recursion depth exceeded")
+    }
+}
+
+pub fn text(s: str) -> V {
+    V.Str { s: std.bytes.of_str(s) }
+}
+
+pub fn same_bytes(a: [u8], b: [u8]) -> bool {
+    std.bytes.cmp(a, b) is .Equal
+}
+
+/// The type's name in Python.
+pub fn py_type(v: V) -> str {
+    match v {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Int { .. } => "int",
+        .Flt { .. } => "float",
+        .Str { .. } => "str",
+        .Arr { .. } => "list",
+        .Obj { .. } => "dict",
+        .Expr { .. } => "_Expression",
+    }
+}
+
+/// The type's name in JMESPath.
+pub fn jmes_type(v: V) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Int { .. } => "number",
+        .Flt { .. } => "number",
+        .Str { .. } => "string",
+        .Arr { .. } => "array",
+        .Obj { .. } => "object",
+        .Expr { .. } => "expref",
+    }
+}
+
+/// JMESPath's falsy values: `''`, `[]`, `{}`, null and false.
+pub fn is_false(v: V) -> bool {
+    match v {
+        .Null => true,
+        .Bool { b } => !b,
+        .Str { s } => s.is_empty(),
+        .Arr { items } => items.is_empty(),
+        .Obj { m } => m.is_empty(),
+        _ => false,
+    }
+}
+
+/// Python's `x is y or x == y`, which `in` and the comparison of lists and dicts use for elements.
+/// It matters for NaN: see `fresh_nan`.
+pub fn same_or_equal(x: V, y: V) -> bool {
+    match (x, y) {
+        (.Flt { x: a }, .Flt { x: b }) => a == b || std.f64.to_bits(a) == std.f64.to_bits(b),
+        _ => py_equal(x, y),
+    }
+}
+
+/// Python's `x == y`, where `True == 1`.
+pub fn py_equal(x: V, y: V) -> bool {
+    match (x, y) {
+        (.Null, .Null) => true,
+        (.Str { s: a }, .Str { s: b }) => same_bytes(a, b),
+        (.Arr { items: a }, .Arr { items: b }) => {
+            if a.len() != b.len() {
+                return false
+            }
+            for i in 0..a.len() {
+                if !same_or_equal(a[i], b[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        (.Obj { m: a }, .Obj { m: b }) => {
+            if a.len() != b.len() {
+                return false
+            }
+            let keys = a.keys_view()
+            let vals = a.values_view()
+            for i in 0..keys.len() {
+                let same = match find_key(b, keys[i]) {
+                    .Some(k) => same_or_equal(vals[i], b.values_view()[k]),
+                    .None => false,
+                }
+                if !same {
+                    return false
+                }
+            }
+            true
+        }
+        (.Expr { id: a, .. }, .Expr { id: b, .. }) => a == b,
+        _ => num_order(x, y) is .Some(.Equal),
+    }
+}
+
+/// `x in items`.
+pub fn list_contains(items: Vec<V>, x: V) -> bool {
+    for item in items {
+        if same_or_equal(item, x) {
+            return true
+        }
+    }
+    false
+}

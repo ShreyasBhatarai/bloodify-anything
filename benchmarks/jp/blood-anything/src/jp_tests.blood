@@ -1,0 +1,77 @@
+namespace jp
+
+/// The program's output for an expression and an input, or the message on standard error.
+priv fn shown(expression: str, input: str) -> str {
+    let out = try {
+        let data = json_loads(input, MAX_DATA_DEPTH)?
+        json_dumps(search(parse(expression, 3)?, data, 3)?, Style.Compact)?
+    } catch {
+        JsonErr.Deep => std.bytes.of_str("deep"),
+        JsonErr.Bad { why } => std.bytes.of_str(why),
+        Err { msg, .. } => msg,
+    }
+    out.into_str() ?? "not UTF-8"
+}
+
+priv fn ast(expression: str) -> str {
+    let out = try { pformat(node_dict(parse(expression, 3)?), 2)? } catch { Err { msg, .. } => msg }
+    out.into_str() ?? "not UTF-8"
+}
+
+test "selects, projects and filters" {
+    let people = r#"{"p": [{"n": "b", "a": 2}, {"n": "a", "a": 2}, {"n": "c", "a": 1}]}"#
+    assert shown("p[?a == `2`].n | [0]", people) == "\"b\""
+    assert shown("p[*].{x: n, y: a}", people) == r#"[{"x":"b","y":2},{"x":"a","y":2},{"x":"c","y":1}]"#
+    assert shown("sort_by(p, &a)[*].n", people) == r#"["c","b","a"]"#
+    assert shown("p[::-2].n", people) == r#"["c","b"]"#
+    assert shown("p[7]", people) == "null"
+}
+
+test "0 and 1 differ from booleans only at the top" {
+    assert shown("`1` == `true`", "0") == "false"
+    assert shown("`[1]` == `[true]`", "0") == "true"
+}
+
+test "numbers print as Python prints them" {
+    assert shown("@", "[1e16, 1e15, 0.0001, 0.00001, 5e-324, -0.0, 1E400, 123456789012345680.0]") == "[1e+16,1000000000000000.0,0.0001,1e-05,5e-324,-0.0,Infinity,1.2345678901234568e+17]"
+    assert shown("sum(@)", "[0.1, 0.2, 0.3]") == "0.6"
+    assert shown("sum(@)", "[9223372036854775807, 1]") == "9223372036854775808"
+    assert shown("[*].floor(@)", "[-2.5, 1e22]") == "[-3,10000000000000000000000]"
+    assert shown("avg(@)", "[1, 2]") == "1.5"
+    assert shown("map(&to_number(@), @)", r#"[" 12 ", "1_0", "x", "٣"]"#) == "[12,10,null,3]"
+}
+
+test "NaN sorts as in CPython" {
+    assert shown("sort(@)", "[3, 2, NaN, 1, 0]") == "[0,2,NaN,1,3]"
+    assert shown("@ == @", "[NaN]") == "true"
+    assert shown("@ == @", "NaN") == "false"
+}
+
+test "errors have the original's text" {
+    assert shown("foo[", "{}") == "Invalid jmespath expression: Incomplete expression:\n\"foo[\"\n     ^"
+    assert shown("a=b", "{}") == "Bad jmespath expression: Unknown token '=':\na=b\n ^"
+    assert shown("abs('a')", "{}") == "In function abs(), invalid type for value: a, expected one of: ['number'], received: \"string\""
+    assert shown("abs()", "{}") == "Expected 1 argument for function abs(), received 0"
+    assert shown("nope(@)", "{}") == "Unknown function: nope()"
+}
+
+test "the AST prints as pprint prints it" {
+    assert ast("foo") == "{'children': [], 'type': 'field', 'value': 'foo'}"
+    assert ast("a.b") == "{'children': [{'children': [], 'type': 'field', 'value': 'a'},\n              {'children': [], 'type': 'field', 'value': 'b'}],\n 'type': 'subexpression'}"
+}
+
+test "options may be shortened and joined" {
+    let args: Vec<Vec<u8>> = [std.bytes.of_str("--file=x"), std.bytes.of_str("--as"), std.bytes.of_str("foo")]
+    match parse_args(args)? {
+        .Run { expression, filename, ast } => {
+            assert same_bytes(expression, "foo") && ast
+            assert same_bytes(filename ?? [], "x")
+        }
+        .Help => assert false,
+    }
+}
+
+test "merge takes pairs, as dict.update does" {
+    assert shown("merge(@, `[[1, 2], [true, 3], [null, 4], [\"a\", 5]]`)", "{}") == r#"{"1":3,"null":4,"a":5}"#
+    assert shown("merge(@, `[1]`)", "{}") == "TypeError: cannot convert dictionary update sequence element to a sequence"
+}

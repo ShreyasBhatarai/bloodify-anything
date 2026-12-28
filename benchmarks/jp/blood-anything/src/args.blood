@@ -1,0 +1,378 @@
+namespace jp
+
+/// What the command line asks for.
+pub enum Command {
+    Run { expression: Vec<u8>, filename: Option<Vec<u8>>, ast: bool }
+    Help
+}
+
+/// The options of the original's `argparse` parser. `Unknown` stands for a word that looks like an option but is none.
+@derive(Copy, Eq)
+priv enum Opt { Help, Filename, Ast, Unknown }
+
+priv struct Match {
+    opt: Opt
+    /// The option as the parser spells it, or the word itself when it is unknown.
+    name: Vec<u8>
+    /// Whether `=` stands before `explicit`.
+    sep: bool
+    explicit: Option<Vec<u8>>
+}
+
+/// `_option_string_actions`, in its order.
+priv fn options() -> Vec<(str, Opt)> {
+    [("-h", Opt.Help), ("--help", Opt.Help), ("-f", Opt.Filename), ("--filename", Opt.Filename), ("--ast", Opt.Ast)]
+}
+
+priv fn find_option(name: [u8]) -> Option<Opt> {
+    for o in options() {
+        if same_bytes(o.0, name) {
+            return .Some(o.1)
+        }
+    }
+    .None
+}
+
+priv fn starts_with(s: [u8], start: [u8]) -> bool {
+    s.len() >= start.len() && same_bytes(s[..start.len()], start)
+}
+
+/// `^-\d+$|^-\d*\.\d+$`, where `$` also matches before a final line end and `\d` takes the digits of any script.
+priv fn is_negative_number(arg: [u8]) -> bool {
+    let chars = chars_of(arg[1..])
+    if chars.len() > 0 && chars[chars.len() - 1] == '\n' {
+        chars.truncate(chars.len() - 1)
+    }
+    let points: u64 = 0
+    for c in chars {
+        if c == '.' {
+            points += 1
+        } else if digit_value(c) is .None {
+            return false
+        }
+    }
+    chars.len() > 0 && points <= 1 && chars[chars.len() - 1] != '.'
+}
+
+/// `_parse_optional`: `.None` for a positional argument, else every option that the word may mean.
+priv fn read_option(arg: [u8]) -> Option<Vec<Match>> {
+    if arg.len() < 2 || arg[0] != '-' {
+        return .None
+    }
+    if find_option(arg) is .Some(opt) {
+        return .Some([Match { opt, name: arg.to_vec(), sep: false, explicit: .None }])
+    }
+    let cut = std.bytes.find_byte(arg, 0, arg.len(), '=')
+    let has_sep = cut < arg.len()
+    let prefix = arg[..cut]
+    let value: Option<Vec<u8>> = if has_sep { .Some(arg[cut + 1..].to_vec()) } else { .None }
+    if has_sep {
+        if find_option(prefix) is .Some(opt) {
+            return .Some([Match { opt, name: prefix.to_vec(), sep: true, explicit: value }])
+        }
+    }
+    let found: Vec<Match> = []
+    let is_long = arg[1] == '-'
+    for o in options() {
+        if !is_long && same_bytes(o.0, arg[..2]) {
+            found.push(Match { opt: o.1, name: std.bytes.of_str(o.0), sep: false, explicit: .Some(arg[2..].to_vec()) })
+        } else if starts_with(o.0, prefix) {
+            found.push(Match { opt: o.1, name: std.bytes.of_str(o.0), sep: has_sep, explicit: value.clone() })
+        }
+    }
+    if found.len() > 0 {
+        return .Some(found)
+    }
+    if is_negative_number(arg) || std.bytes.find_byte(arg, 0, arg.len(), ' ') < arg.len() {
+        return .None
+    }
+    .Some([Match { opt: Opt.Unknown, name: arg.to_vec(), sep: false, explicit: .None }])
+}
+
+/// The option's name in an error message.
+priv fn full_name(opt: Opt) -> str {
+    match opt {
+        .Help => "-h/--help",
+        .Filename => "-f/--filename",
+        .Ast => "--ast",
+        .Unknown => "",
+    }
+}
+
+priv fn option_error(opt: Opt, reason: [u8]) -> Err {
+    let msg = std.bytes.of_str("argument ${full_name(opt)}: ")
+    msg.push_bytes(reason)
+    Err { kind: ErrKind.Parse, msg }
+}
+
+/// The state of `_parse_known_args`.
+priv struct ArgParser {
+    args: Vec<Vec<u8>>
+    /// `O` for an option, `A` for an argument, `-` for `--`.
+    pattern: Vec<u8>
+    matches: Vec<Vec<Match>>
+    expression: Option<Vec<u8>>
+    filename: Option<Vec<u8>>
+    ast: bool
+    help: bool
+    extras: Vec<Vec<u8>>
+}
+
+/// Reads the command line as the original's `argparse` parser does. An error holds the text after `jp.py: error: `.
+pub fn parse_args(args: Vec<Vec<u8>>) -> Command fails { Err } {
+    let p = ArgParser { args: args.clone(), pattern: [], matches: [], expression: .None, filename: .None, ast: false, help: false, extras: [] }
+    let last_option: Option<u64> = .None
+    let rest = false
+    for i in 0..args.len() {
+        let kind: u8 = 'A'
+        let found: Vec<Match> = []
+        if !rest {
+            if same_bytes(args[i], "--") {
+                kind = '-'
+                rest = true
+            } else if read_option(args[i]) is .Some(m) {
+                kind = 'O'
+                found = m.clone()
+                last_option = .Some(i)
+            }
+        }
+        p.pattern.push(kind)
+        p.matches.push(move found)
+    }
+    let at: u64 = 0
+    while (last_option is .Some(last)) && at <= last {
+        let next = at
+        while p.pattern[next] != 'O' {
+            next += 1
+        }
+        if at != next {
+            let end = p.take_expression(at)
+            if end > at {
+                at = end
+                continue
+            }
+            for i in at..next {
+                p.extras.push(args[i].clone())
+            }
+            at = next
+        }
+        at = p.take_option(at)?
+        if p.help {
+            return Command.Help
+        }
+    }
+    at = p.take_expression(at)
+    for i in at..args.len() {
+        p.extras.push(args[i].clone())
+    }
+    let ArgParser { expression, filename, ast, extras, .. } = move p
+    let .Some(found) = move expression else {
+        fail Err { kind: ErrKind.Parse, msg: std.bytes.of_str("the following arguments are required: expression") }
+    }
+    if extras.len() > 0 {
+        let msg = std.bytes.of_str("unrecognized arguments:")
+        for extra in extras {
+            msg.push(' ')
+            msg.push_bytes(extra)
+        }
+        fail Err { kind: ErrKind.Parse, msg }
+    }
+    Command.Run { expression: found, filename, ast }
+}
+
+/// `consume_positionals`: takes the expression at `at`, if it is still missing, with a `--` on either side.
+priv fn ArgParser.take_expression(mut p: ArgParser, at: u64) -> u64 {
+    if p.expression is .Some(_) {
+        return at
+    }
+    let i = at
+    if i < p.pattern.len() && p.pattern[i] == '-' {
+        i += 1
+    }
+    if i >= p.pattern.len() || p.pattern[i] != 'A' {
+        return at
+    }
+    p.expression = .Some(p.args[i].clone())
+    i += 1
+    if i < p.pattern.len() && p.pattern[i] == '-' {
+        i += 1
+    }
+    i
+}
+
+/// `consume_optional`: returns the index after the option and its value.
+priv fn ArgParser.take_option(mut p: ArgParser, at: u64) -> u64 fails { Err } {
+    let found = p.matches[at].clone()
+    if found.len() > 1 {
+        let msg = std.bytes.of_str("ambiguous option: ")
+        msg.push_bytes(p.args[at])
+        msg.push_str(" could match ")
+        for i in 0..found.len() {
+            if i > 0 {
+                msg.push_str(", ")
+            }
+            msg.push_bytes(found[i].name)
+        }
+        fail Err { kind: ErrKind.Parse, msg }
+    }
+    let m = found[0].clone()
+    // The flags of a word such as `-hf` act only once the whole word is read.
+    let help = false
+    let end = at + 1
+    while true {
+        if m.opt == Opt.Unknown {
+            p.extras.push(p.args[at].clone())
+            return at + 1
+        }
+        let takes_value = m.opt == Opt.Filename
+        let .Some(explicit) = m.explicit.clone() else {
+            if takes_value {
+                if end >= p.pattern.len() || p.pattern[end] != 'A' {
+                    fail option_error(m.opt, "expected one argument")
+                }
+                p.filename = .Some(p.args[end].clone())
+                end += 1
+            } else if m.opt == Opt.Ast {
+                p.ast = true
+            } else {
+                help = true
+            }
+            break
+        }
+        if takes_value {
+            p.filename = .Some(explicit)
+            break
+        }
+        // Only `-h` can be here with a value that may hold more one-letter options.
+        if m.name[1] == '-' || explicit.is_empty() || m.sep || explicit[0] == '-' {
+            fail option_error(m.opt, joined("ignored explicit argument ", str_repr(explicit), ""))
+        }
+        help = true
+        let first = char_at(explicit, 0)
+        let name: Vec<u8> = ['-']
+        name.push_bytes(explicit[..first.next])
+        let .Some(opt) = find_option(name) else {
+            p.extras.push(joined("-", explicit, ""))
+            break
+        }
+        let tail = explicit[first.next..].to_vec()
+        let sep = tail.len() > 0 && tail[0] == '='
+        m = Match { opt, name, sep, explicit: if tail.is_empty() { Option.None } else if sep { .Some(tail[1..].to_vec()) } else { .Some(tail) } }
+    }
+    p.help = help
+    end
+}
+
+/// The words of `text` in lines of at most `width`, as `textwrap.wrap` breaks them. No word here is longer than the
+/// smallest width, 11.
+priv fn wrap(text: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        if !line.is_empty() && line.len() + 1 + word.len() > width {
+            lines.push(line.clone())
+            line = ""
+        }
+        if !line.is_empty() {
+            line.push(" ")
+        }
+        line.push(word)
+    }
+    lines.push(line)
+    lines
+}
+
+priv fn spaces(n: u64) -> str {
+    let s = ""
+    for _ in 0..n {
+        s.push(" ")
+    }
+    s
+}
+
+/// `get_lines` of `_format_usage`: `parts` in lines of at most `width`, after `indent` spaces. The first line has
+/// no indent when the text before it is `before` long.
+priv fn usage_lines(parts: [str], indent: u64, before: Option<u64>, width: i64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    let size = (before ?? indent).to_i64() - 1
+    for part in parts {
+        if size + 1 + part.len().to_i64() > width && !line.is_empty() {
+            lines.push(line.clone())
+            line = ""
+            size = indent.to_i64() - 1
+        }
+        if !line.is_empty() {
+            line.push(" ")
+        }
+        line.push(part)
+        size += part.len().to_i64() + 1
+    }
+    if !line.is_empty() {
+        lines.push(line)
+    }
+    for i in 0..lines.len() {
+        if i > 0 || before is .None {
+            lines[i] = "${spaces(indent)}${lines[i]}"
+        }
+    }
+    lines
+}
+
+/// The usage text, for a terminal with `columns` columns.
+pub fn usage(columns: i64) -> str {
+    let width = columns - 2
+    let options: Vec<str> = ["[-h]", "[-f FILENAME]", "[--ast]"]
+    let full = "usage: jp.py [-h] [-f FILENAME] [--ast] expression"
+    if full.len().to_i64() <= width {
+        return "$full\n"
+    }
+    let lines: Vec<str> = []
+    // `usage: jp.py` is 12 characters long.
+    if 12.0 <= 0.75 * width.to_f64() {
+        let parts: Vec<str> = ["jp.py"]
+        parts.append_cloned(options)
+        lines = usage_lines(parts, 13, .Some(7), width)
+        lines.append_cloned(usage_lines(["expression"], 13, .None, width))
+    } else {
+        let parts = options.clone()
+        parts.push("expression")
+        lines = usage_lines(parts, 7, .None, width)
+        if lines.len() > 1 {
+            lines = usage_lines(options, 7, .None, width)
+            lines.append_cloned(usage_lines(["expression"], 7, .None, width))
+        }
+        lines.insert(0, "jp.py") ?? ()
+    }
+    "usage: ${std.text.join(lines, "\n")}\n"
+}
+
+/// The text of `--help`, for a terminal with `columns` columns.
+pub fn help(columns: i64) -> str {
+    let width = columns - 2
+    let column = std.num.min(24, std.num.max(width - 20, 4)).to_u64()
+    let text_width = std.num.max(width - column.to_i64(), 11).to_u64()
+    let rows: Vec<(str, str)> = [
+        ("-h, --help", "show this help message and exit"),
+        ("-f, --filename FILENAME", "The filename containing the input data. If a filename is not given then data is read from stdin."),
+        ("--ast", "Pretty print the AST, do not search the data."),
+    ]
+    let out = usage(columns)
+    out.push("\npositional arguments:\n  expression\n\noptions:\n")
+    for row in rows {
+        let lines = wrap(row.1, text_width)
+        out.push("  ${row.0}")
+        let first: u64 = 0
+        // The help starts on the same line when the option leaves two spaces before it.
+        if row.0.len() + 4 <= column {
+            out.push(spaces(column - 2 - row.0.len()))
+            out.push(lines[0])
+            first = 1
+        }
+        out.push("\n")
+        for i in first..lines.len() {
+            out.push("${spaces(column)}${lines[i]}\n")
+        }
+    }
+    out
+}

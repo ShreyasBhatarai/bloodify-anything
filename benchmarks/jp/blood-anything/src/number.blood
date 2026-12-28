@@ -1,0 +1,407 @@
+namespace jp
+
+/// Python refuses to convert an int with more decimal digits than this to or from text.
+pub const MAX_INT_DIGITS: u64 = 4300
+
+pub fn int(n: i64) -> V {
+    V.Int { n: std.bigint.BigInt.from_i64(n) }
+}
+
+/// The int written by ASCII digits with an optional `-`, `.None` when it has too many digits.
+pub fn int_of_digits(s: [u8]) -> Option<std.bigint.BigInt> {
+    let signed = s.len() > 0 && s[0] == '-'
+    let count = if signed { s.len() - 1 } else { s.len() }
+    if count > MAX_INT_DIGITS {
+        return .None
+    }
+    let t = std.text.from_utf8_slice(s) ?? ""
+    (try std.bigint.BigInt.parse(t)).ok()
+}
+
+/// `str(n)`.
+pub fn int_text(n: std.bigint.BigInt) -> str fails { Err } {
+    let s = n.to_str()
+    let digits = if n.is_neg() { s.len() - 1 } else { s.len() }
+    if digits > MAX_INT_DIGITS {
+        fail crash("ValueError: Exceeds the limit (4300 digits) for integer string conversion")
+    }
+    s
+}
+
+/// A NaN that is its own object in Python: the one `json` returns is always the same object, so a list that
+/// holds it equals itself, but a computed NaN differs from every other. The payload carries the identity.
+pub fn fresh_nan(mut next_id: u64) -> f64 {
+    next_id += 1
+    std.f64.from_bits(0x7ff8_0000_0000_0000 | next_id)
+}
+
+/// `float.__repr__`.
+pub fn float_repr(x: f64) -> str {
+    if x.is_nan() {
+        return "nan"
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf" } else { "-inf" }
+    }
+    let negative = std.f64.to_bits(x) >> 63 == 1
+    if x == 0.0 {
+        return if negative { "-0.0" } else { "0.0" }
+    }
+    // The shortest digits that read back as x, and the place of the decimal point after the first of them.
+    let shown: str = std.text.show(x)
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let b: [u8] = shown
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' || c == 'E' {
+            let from = if b[i + 1] == '+' { i + 2 } else { i + 1 }
+            exponent = std.num.parse_i64(shown[from..]) ?? 0
+            break
+        } else if c >= '0' && c <= '9' {
+            if digits.len() > 0 || c != '0' {
+                digits.push(c)
+                if !seen_point {
+                    point += 1
+                }
+            } else if seen_point {
+                point -= 1
+            }
+        }
+        i += 1
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' {
+        digits.truncate(digits.len() - 1)
+    }
+    point += exponent
+    let n = digits.len().to_i64()
+    let out: Vec<u8> = []
+    if negative {
+        out.push('-')
+    }
+    if point > 16 || point < -3 {
+        out.push(digits[0])
+        if n > 1 {
+            out.push('.')
+            out.push_bytes(digits[1..])
+        }
+        let e = point - 1
+        out.push_str(if e < 0 { "e-" } else { "e+" })
+        let size = if e < 0 { -e } else { e }
+        if size < 10 {
+            out.push('0')
+        }
+        out.push_i64(size)
+    } else if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-point) {
+            out.push('0')
+        }
+        out.push_bytes(digits)
+    } else {
+        for k in 0..std.num.max(n, point) {
+            if k == point {
+                out.push('.')
+            }
+            out.push(if k < n { digits[k.to_u64()] } else { '0' })
+        }
+        if n <= point {
+            out.push_str(".0")
+        }
+    }
+    out.into_str() ?? ""
+}
+
+/// The int nearest to a finite `x` on the side of zero.
+priv fn truncated(x: f64) -> std.bigint.BigInt {
+    let bits = std.f64.to_bits(x)
+    let exp = ((bits >> 52) & 0x7ff).to_i64() - 1075
+    let size = std.bigint.BigInt.from_u64((bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000)
+    if exp < -52 {
+        return std.bigint.BigInt.zero()
+    }
+    let whole = if exp >= 0 { size.shl(exp.to_u64()) } else { size.shr((-exp).to_u64()) }
+    if x < 0.0 { whole.neg() } else { whole }
+}
+
+/// `math.floor` (`up` is false) or `math.ceil` of a float.
+pub fn round_to_int(x: f64, up: bool) -> std.bigint.BigInt fails { Err } {
+    if x.is_nan() {
+        fail crash("ValueError: cannot convert float NaN to integer")
+    }
+    if x.is_infinite() {
+        fail crash("OverflowError: cannot convert float infinity to integer")
+    }
+    let whole = truncated(x)
+    let back = nearest_float(whole)
+    if up && back < x {
+        whole.add(std.bigint.BigInt.one())
+    } else if !up && back > x {
+        whole.sub(std.bigint.BigInt.one())
+    } else {
+        whole
+    }
+}
+
+/// `n / d` rounded to the nearest float, ties to even; infinite when it is too large.
+pub fn ratio(n: std.bigint.BigInt, d: u64) -> f64 {
+    let size = n.abs()
+    if size.is_zero() {
+        return 0.0
+    }
+    // Keep at least 64 bits of the quotient, and note in its last bit whether anything was cut off.
+    let shift: u64 = if size.bit_len() < 128 { 128 - size.bit_len() } else { 0 }
+    let parts = size.shl(shift).div_rem(std.bigint.BigInt.from_u64(d)) ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    let (quotient, rest) = move parts
+    let cut = !rest.is_zero()
+    let drop = quotient.bit_len() - 64
+    let top = quotient.shr(drop)
+    if top.shl(drop) != quotient {
+        cut = true
+    }
+    let m = top.to_u64_wrapping()
+    let kept = m >> 11
+    let below = m & 0x7ff
+    if below > 0x400 || (below == 0x400 && (cut || (kept & 1) == 1)) {
+        kept += 1
+    }
+    let exp = drop.to_i64() - shift.to_i64() + 11
+    if kept == 0x20_0000_0000_0000 {
+        kept = 0x10_0000_0000_0000
+        exp += 1
+    }
+    let biased = exp + 1075
+    let value = if biased >= 0x7ff {
+        std.f64.INFINITY
+    } else {
+        std.f64.from_bits((biased.to_u64() << 52) | (kept & 0xf_ffff_ffff_ffff))
+    }
+    if n.is_neg() { -value } else { value }
+}
+
+priv fn nearest_float(n: std.bigint.BigInt) -> f64 {
+    ratio(n, 1)
+}
+
+/// `float(n)`.
+pub fn int_to_float(n: std.bigint.BigInt) -> f64 fails { Err } {
+    let x = nearest_float(n)
+    if x.is_infinite() {
+        fail crash("OverflowError: int too large to convert to float")
+    }
+    x
+}
+
+priv fn order_int_float(n: std.bigint.BigInt, x: f64) -> Option<Ordering> {
+    if x.is_nan() {
+        return .None
+    }
+    if x.is_infinite() {
+        return .Some(if x > 0.0 { Ordering.Less } else { Ordering.Greater })
+    }
+    let whole = truncated(x)
+    let order = Ord.cmp(n, whole)
+    if !(order is .Equal) {
+        return .Some(order)
+    }
+    order_floats(nearest_float(whole), x)
+}
+
+priv fn order_floats(a: f64, b: f64) -> Option<Ordering> {
+    if a < b {
+        .Some(.Less)
+    } else if a > b {
+        .Some(.Greater)
+    } else if a == b {
+        .Some(.Equal)
+    } else {
+        .None
+    }
+}
+
+priv fn bool_int(b: bool) -> std.bigint.BigInt {
+    std.bigint.BigInt.from_u64(if b { 1 } else { 0 })
+}
+
+/// How Python orders two numbers or bools; `.None` for NaN and for anything that is not a number.
+pub fn num_order(x: V, y: V) -> Option<Ordering> {
+    match (x, y) {
+        (.Bool { b }, _) => num_order(V.Int { n: bool_int(b) }, y),
+        (_, .Bool { b }) => num_order(x, V.Int { n: bool_int(b) }),
+        (.Int { n: a }, .Int { n: b }) => .Some(Ord.cmp(a, b)),
+        (.Int { n }, .Flt { x: f }) => order_int_float(n, f),
+        (.Flt { x: f }, .Int { n }) => match order_int_float(n, f) {
+            .Some(.Less) => .Some(.Greater),
+            .Some(.Greater) => .Some(.Less),
+            other => other,
+        },
+        (.Flt { x: a }, .Flt { x: b }) => order_floats(a, b),
+        _ => .None,
+    }
+}
+
+/// `x < y` for two numbers or two strings, the only pairs that the original compares this way.
+pub fn less(x: V, y: V) -> bool {
+    match (x, y) {
+        (.Str { s: a }, .Str { s: b }) => std.bytes.cmp(a, b) is .Less,
+        _ => num_order(x, y) is .Some(.Less),
+    }
+}
+
+/// The float written in ASCII as Python's `float` reads it, without underscores and spaces around it.
+pub fn parse_float(s: [u8]) -> Option<f64> {
+    let negative = s.len() > 0 && s[0] == '-'
+    let from: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    let body = s[from..]
+    let word = std.text.lower(std.text.from_utf8_slice(body) ?? "")
+    let size = if word == "inf" || word == "infinity" {
+        std.f64.INFINITY
+    } else if word == "nan" {
+        std.f64.NAN
+    } else {
+        match decimal_float(body) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+    }
+    .Some(if negative { -size } else { size })
+}
+
+/// `digits[.digits][e[+-]digits]`, rounded to the nearest float.
+priv fn decimal_float(s: [u8]) -> Option<f64> {
+    let digits: Vec<u8> = []
+    let i: u64 = 0
+    let seen: u64 = 0
+    let scale: i64 = 0
+    let after_point = false
+    while i < s.len() && ((s[i] >= '0' && s[i] <= '9') || (s[i] == '.' && !after_point)) {
+        if s[i] == '.' {
+            after_point = true
+        } else {
+            seen += 1
+            if digits.len() > 0 || s[i] != '0' {
+                digits.push(s[i])
+            }
+            if after_point {
+                scale -= 1
+            }
+        }
+        i += 1
+    }
+    if seen == 0 {
+        return .None
+    }
+    if i < s.len() {
+        if s[i] != 'e' && s[i] != 'E' {
+            return .None
+        }
+        i += 1
+        let down = i < s.len() && s[i] == '-'
+        if i < s.len() && (s[i] == '-' || s[i] == '+') {
+            i += 1
+        }
+        if i == s.len() {
+            return .None
+        }
+        let exp: i64 = 0
+        while i < s.len() {
+            if s[i] < '0' || s[i] > '9' {
+                return .None
+            }
+            // Past this size only the sign matters: no input is long enough to bring the value back.
+            exp = std.num.min(exp * 10 + (s[i] - '0').to_i64(), 1_000_000_000_000)
+            i += 1
+        }
+        scale += if down { -exp } else { exp }
+    }
+    if digits.is_empty() {
+        return .Some(0.0)
+    }
+    let magnitude = digits.len().to_i64() + scale
+    if magnitude > 310 {
+        return .Some(std.f64.INFINITY)
+    }
+    if magnitude < -330 {
+        return .Some(0.0)
+    }
+    let t = digits.into_str() ?? ""
+    (try std.num.parse_f64("${t}e${scale}")).ok()
+}
+
+/// The ASCII form that `int()` and `float()` read: digits of other scripts become ASCII digits, other
+/// non-ASCII spaces become spaces, and spaces around the number go. `.None` when nothing can match.
+priv fn number_text(s: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let at = char_at(s, i)
+        if at.c < 0x80 {
+            out.push(at.c.to_u8())
+        } else if is_space(at.c) {
+            out.push(' ')
+        } else if digit_value(at.c) is .Some(d) {
+            out.push('0' + d.to_u8())
+        } else {
+            return .None
+        }
+        i = at.next
+    }
+    let from: u64 = 0
+    let to = out.len()
+    while from < to && is_c_space(out[from]) {
+        from += 1
+    }
+    while to > from && is_c_space(out[to - 1]) {
+        to -= 1
+    }
+    .Some(out.slice(from, to))
+}
+
+priv fn is_c_space(b: u8) -> bool {
+    b == ' ' || (b >= 9 && b <= 13)
+}
+
+/// The text without its underscores, `.None` when one is not between two digits.
+priv fn without_underscores(s: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        if s[i] != '_' {
+            out.push(s[i])
+        } else if i == 0 || i + 1 == s.len() || !is_digit(s[i - 1]) || !is_digit(s[i + 1]) {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// `to_number` of a string: `int(s)`, else `float(s)`, else null.
+pub fn number_of_text(s: [u8], mut next_id: u64) -> V {
+    let .Some(spaced) = number_text(s) else { return V.Null }
+    let .Some(t) = without_underscores(spaced) else { return V.Null }
+    let from: u64 = if t.len() > 0 && (t[0] == '-' || t[0] == '+') { 1 } else { 0 }
+    let whole = t.len() > from
+    for i in from..t.len() {
+        if !is_digit(t[i]) {
+            whole = false
+        }
+    }
+    if whole {
+        let start: u64 = if t[0] == '+' { 1 } else { 0 }
+        if int_of_digits(t[start..]) is .Some(n) {
+            return V.Int { n: n.clone() }
+        }
+    }
+    match parse_float(t) {
+        .Some(x) => V.Flt { x: if x.is_nan() { fresh_nan(mut next_id) } else { x } },
+        .None => V.Null,
+    }
+}

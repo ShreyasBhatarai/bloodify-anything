@@ -1,0 +1,237 @@
+namespace jp.eval
+
+/// Runs a syntax tree on data. `seen` holds the types that number checks have met: Python nests
+/// deeper the first time.
+pub struct Machine { heap: jp.value.Heap, tree: jp.parser.Tree, seen: Vec<str> }
+
+/// The depth of the first visit in Python, where main() is 2.
+const FIRST: u64 = 5
+
+/// The original's expression.search(data).
+pub fn search(move heap: jp.value.Heap, move tree: jp.parser.Tree, data: u64) -> (jp.value.Heap, u64) fails { jp.fault.Fault } {
+    let root = tree.root
+    let m = Machine { heap: move heap, tree: move tree, seen: [] }
+    let r = m.visit(root, data, FIRST)?
+    let Machine { heap, .. } = m
+    (move heap, r)
+}
+
+fn crash(why: str) -> jp.fault.Fault { jp.fault.Fault.Crash { why: why.clone() } }
+
+fn Machine.kid(m: Machine, node: u64, i: u64) -> u64 { m.tree.branches[node].kids[i] }
+
+fn Machine.kids(m: Machine, node: u64) -> u64 { m.tree.branches[node].kids.len() }
+
+/// The value of a node for `value`. `d` is the depth of the same call in Python.
+pub fn Machine.visit(mut m: Machine, node: u64, value: u64, d: u64) -> u64 fails { jp.fault.Fault } {
+    jp.fault.check_depth(d + 1)?
+    let own = m.tree.branches[node].value ?? jp.value.NULL
+    match m.tree.branches[node].node {
+        .Subexpression => m.chain(node, value, d)?,
+        .IndexExpression => m.chain(node, value, d)?,
+        .Pipe => m.chain(node, value, d)?,
+        .KeyValue => m.visit(m.kid(node, 0), value, d + 2)?,
+        .Current => value,
+        .Identity => value,
+        .Literal => own,
+        .Field => {
+            if m.heap.objs[value] is .Dict(fields) {
+                if m.heap.objs[own] is .Str(name) { return fields.lookup(name) ?? jp.value.NULL }
+            }
+            jp.value.NULL
+        }
+        .Comparator => {
+            let left = m.visit(m.kid(node, 0), value, d + 2)?
+            let right = m.visit(m.kid(node, 1), value, d + 2)?
+            jp.value.boolean_or_null(m.compare(m.tree.branches[node].op, left, right, d + 2)?)
+        }
+        .Expref => {
+            jp.fault.check_depth(d + 2)?
+            m.heap.add(.Expref(m.kid(node, 0)))
+        }
+        .Function => {
+            let args: Vec<u64> = []
+            for i in 0..m.kids(node) { args.push(m.visit(m.kid(node, i), value, d + 2)?) }
+            let .Str(name) = m.heap.objs[own] else { return jp.value.NULL }
+            let known = jp.value.ascii(name)
+            jp.functions.call(mut m, known, args, d + 2)?
+        }
+        .Projection => {
+            let base = m.visit(m.kid(node, 0), value, d + 2)?
+            if !jp.value.is_list(m.heap, base) { return jp.value.NULL }
+            let items = jp.value.items(m.heap, base)
+            m.project(node, items, d)?
+        }
+        .ValueProjection => {
+            let base = m.visit(m.kid(node, 0), value, d + 2)?
+            if !jp.value.is_dict(m.heap, base) { return jp.value.NULL }
+            let items = jp.value.dict_values(m.heap, base)
+            m.project(node, items, d)?
+        }
+        .Filter => {
+            let base = m.visit(m.kid(node, 0), value, d + 2)?
+            if !jp.value.is_list(m.heap, base) { return jp.value.NULL }
+            let out: Vec<u64> = []
+            for item in jp.value.items(m.heap, base) {
+                let verdict = m.visit(m.kid(node, 2), item, d + 2)?
+                jp.fault.check_depth(d + 3)?
+                if jp.value.is_false(m.heap, verdict) { continue }
+                let r = m.visit(m.kid(node, 1), item, d + 2)?
+                if r != jp.value.NULL { out.push(r) }
+            }
+            m.heap.add(.List(move out))
+        }
+        .Flatten => {
+            let base = m.visit(m.kid(node, 0), value, d + 2)?
+            if !jp.value.is_list(m.heap, base) { return jp.value.NULL }
+            let out: Vec<u64> = []
+            for item in jp.value.items(m.heap, base) {
+                if m.heap.objs[item] is .List(inner) {
+                    for r in inner { out.push(r) }
+                } else {
+                    out.push(item)
+                }
+            }
+            m.heap.add(.List(move out))
+        }
+        .Index => {
+            if m.heap.objs[value] is .List(v) {
+                let i = place(m.heap, own, 0)
+                let n = v.len().to_i64()
+                let at = if i < 0 { i + n } else { i }
+                if at >= 0 && at < n { return v[at.to_u64()] }
+            }
+            jp.value.NULL
+        }
+        .Slice => {
+            if !jp.value.is_list(m.heap, value) { return jp.value.NULL }
+            let items = jp.value.items(m.heap, value)
+            let out = slice(m.heap, items, m.kid(node, 0), m.kid(node, 1), m.kid(node, 2))?
+            m.heap.add(.List(move out))
+        }
+        .MultiDict => {
+            if value == jp.value.NULL { return jp.value.NULL }
+            let out: Map<Vec<u32>, u64> = Map.new()
+            for i in 0..m.kids(node) {
+                let pair = m.kid(node, i)
+                let r = m.visit(pair, value, d + 2)?
+                let key = m.tree.branches[pair].value ?? jp.value.NULL
+                if m.heap.objs[key] is .Str(name) { out.insert(name.clone(), r) }
+            }
+            m.heap.add(.Dict(move out))
+        }
+        .MultiList => {
+            if value == jp.value.NULL { return jp.value.NULL }
+            let out: Vec<u64> = []
+            for i in 0..m.kids(node) { out.push(m.visit(m.kid(node, i), value, d + 2)?) }
+            m.heap.add(.List(move out))
+        }
+        .Or => {
+            let left = m.visit(m.kid(node, 0), value, d + 2)?
+            if !jp.value.is_false(m.heap, left) { return left }
+            m.visit(m.kid(node, 1), value, d + 2)?
+        }
+        .And => {
+            let left = m.visit(m.kid(node, 0), value, d + 2)?
+            if jp.value.is_false(m.heap, left) { return left }
+            m.visit(m.kid(node, 1), value, d + 2)?
+        }
+        .Not => {
+            // The original says that !0 is false, so no number is ever "not".
+            let r = m.visit(m.kid(node, 0), value, d + 2)?
+            m.check_number(r, d + 2)?
+            jp.value.boolean(jp.value.is_false(m.heap, r))
+        }
+    }
+}
+
+/// Each kid gets the result of the one before it.
+fn Machine.chain(mut m: Machine, node: u64, value: u64, d: u64) -> u64 fails { jp.fault.Fault } {
+    let r = value
+    for i in 0..m.kids(node) { r = m.visit(m.kid(node, i), r, d + 2)? }
+    r
+}
+
+/// The second kid for each item, without the nulls.
+fn Machine.project(mut m: Machine, node: u64, items: Vec<u64>, d: u64) -> u64 fails { jp.fault.Fault } {
+    let out: Vec<u64> = []
+    for item in items {
+        let r = m.visit(m.kid(node, 1), item, d + 2)?
+        if r != jp.value.NULL { out.push(r) }
+    }
+    m.heap.add(.List(move out))
+}
+
+/// The nesting of the original's _is_actual_number(r), called at depth `d`.
+fn Machine.check_number(mut m: Machine, r: u64, d: u64) -> () fails { jp.fault.Fault } {
+    let name = jp.value.type_name(m.heap, r)
+    let more: u64 = if name == "bool" { 0 } else if m.seen.contains(name) { 1 } else if name == "float" { 4 } else { 6 }
+    if more > 1 { m.seen.push(name.clone()) }
+    jp.fault.check_depth(d + more)?
+}
+
+/// `.None` stands for null: only numbers and text have an order.
+fn Machine.compare(mut m: Machine, op: jp.lexer.Kind, x: u64, y: u64, d: u64) -> Option<bool> fails { jp.fault.Fault } {
+    let numbers = jp.value.is_number(m.heap, x) && jp.value.is_number(m.heap, y)
+    if op == .Eq || op == .Ne {
+        m.check_number(x, d + 2)?
+        m.check_number(y, d + 2)?
+        // Python has 1 == True. The original undoes that here, though not inside lists.
+        let mixed = !numbers && jp.value.number(m.heap, x).is_some() && jp.value.number(m.heap, y).is_some()
+            && jp.value.type_name(m.heap, x) != jp.value.type_name(m.heap, y)
+        let equal = !mixed && jp.value.equal(m.heap, x, y)
+        return .Some(equal == (op == .Eq))
+    }
+    m.check_number(x, d + 1)?
+    let x_ok = jp.value.is_number(m.heap, x) || jp.value.is_str(m.heap, x)
+    if !x_ok { return .None }
+    m.check_number(y, d + 1)?
+    let y_ok = jp.value.is_number(m.heap, y) || jp.value.is_str(m.heap, y)
+    if !y_ok { return .None }
+    let .Some(c) = order(m.heap, x, y)? else { return .Some(false) }
+    .Some(if op == .Lt { c < 0 } else if op == .Gt { c > 0 } else if op == .Lte { c <= 0 } else { c >= 0 })
+}
+
+/// The order of two numbers or two texts: -1, 0 or 1. `.None` if one is NaN.
+pub fn order(h: jp.value.Heap, x: u64, y: u64) -> Option<i64> fails { jp.fault.Fault } {
+    if h.objs[x] is .Str(a) {
+        if h.objs[y] is .Str(b) { return .Some(jp.value.compare_text(a, b)) }
+    }
+    let .Some(a) = jp.value.number(h, x) else { fail crash("'<' not supported between instances of 'str' and a number") }
+    let .Some(b) = jp.value.number(h, y) else { fail crash("'<' not supported between instances of a number and 'str'") }
+    jp.number.compare(a, b)
+}
+
+/// No list is as long as this, so larger numbers can be cut to it.
+const FAR: i64 = 0x3fffffffffffffff
+
+/// The number an object holds, cut to what a list can have; `missing` for null.
+fn place(h: jp.value.Heap, r: u64, missing: i64) -> i64 {
+    match h.objs[r] {
+        .Int(i) => if i > FAR { FAR } else if i < -FAR { -FAR } else { i },
+        .Big(b) => if b.is_neg() { -FAR } else { FAR },
+        _ => missing,
+    }
+}
+
+/// Python's items[start:stop:step].
+fn slice(h: jp.value.Heap, items: Vec<u64>, start: u64, stop: u64, step: u64) -> Vec<u64> fails { jp.fault.Fault } {
+    let by = place(h, step, 1)
+    if by == 0 { fail crash("slice step cannot be zero") }
+    let n = items.len().to_i64()
+    let i = bound(place(h, start, if by < 0 { FAR } else { 0 }), n, by)
+    let end = if stop == jp.value.NULL && by < 0 { -1 } else { bound(place(h, stop, FAR), n, by) }
+    let out: Vec<u64> = []
+    while (by > 0 && i < end) || (by < 0 && i > end) {
+        out.push(items[i.to_u64()])
+        i += by
+    }
+    out
+}
+
+fn bound(i: i64, n: i64, by: i64) -> i64 {
+    let at = if i < 0 { i + n } else { i }
+    if at < 0 { return if by < 0 { -1 } else { 0 } }
+    if at >= n { return if by < 0 { n - 1 } else { n } }
+    at
+}

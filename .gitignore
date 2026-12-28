@@ -3,3 +3,6 @@ __pycache__/
 .bloodify/
 .blood/
 /examples/*/port/out
+/benchmarks/*/upstream/
+/benchmarks/*/original/
+/benchmarks/*/*/out

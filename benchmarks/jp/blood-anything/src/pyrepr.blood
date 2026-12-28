@@ -1,0 +1,296 @@
+namespace jp
+
+/// `str(expr)`: Python prints an address, which changes from run to run.
+pub fn expr_text(id: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_str("<jmespath.visitor._Expression object at 0x7f0000")
+    push_hex(mut out, (id * 16).to_u32(), 6)
+    out.push('>')
+    out.into_str() ?? ""
+}
+
+/// `str(v)`.
+pub fn py_str(v: V) -> Vec<u8> fails { Err } {
+    if v is .Str { s } { s.clone() } else { py_repr(v)? }
+}
+
+/// `repr(v)`, with the keys of a dict in their own order.
+pub fn py_repr(v: V) -> Vec<u8> fails { Err } {
+    let out: Vec<u8> = []
+    write_repr(mut out, v, false, 1)?
+    out
+}
+
+/// `repr(s)`.
+pub fn str_repr(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len() + 2)
+    write_str_repr(mut out, s)
+    out
+}
+
+/// The keys' indexes in the order of `sorted(keys)`.
+priv fn sorted_order(keys: [Vec<u8>]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b => std.bytes.cmp(keys[a], keys[b]) }
+    order
+}
+
+/// How deep `repr` can nest lists and dicts.
+const MAX_REPR_DEPTH: u64 = 9995
+
+/// Writes `repr(v)`. With `sorted`, it is what `pprint` writes on one line, and `depth` counts Python frames
+/// (two for each level); else `depth` counts levels.
+priv fn write_repr(mut out: Vec<u8>, v: V, sorted: bool, depth: u64) fails { Err } {
+    if sorted {
+        check_frames(depth)?
+    } else if depth > MAX_REPR_DEPTH + 1 {
+        fail crash("RecursionError: maximum recursion depth exceeded while getting the repr of an object")
+    }
+    let inner = if sorted { depth + 2 } else { depth + 1 }
+    match v {
+        .Null => out.push_str("None"),
+        .Bool { b } => out.push_str(if b { "True" } else { "False" }),
+        .Int { n } => out.push_str(int_text(n)?),
+        .Flt { x } => out.push_str(float_repr(x)),
+        .Str { s } => write_str_repr(mut out, s),
+        .Expr { id, .. } => out.push_str(expr_text(id)),
+        .Arr { items } => {
+            out.push('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                write_repr(mut out, items[i], sorted, inner)?
+            }
+            out.push(']')
+        }
+        .Obj { m } => {
+            out.push('{')
+            let keys = m.keys_view()
+            let vals = m.values_view()
+            let order = if sorted { sorted_order(keys) } else { Vec.new<u64>() }
+            for i in 0..keys.len() {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                let k = if sorted { order[i] } else { i }
+                write_repr(mut out, key_value(keys[k]), sorted, inner)?
+                out.push_str(": ")
+                write_repr(mut out, vals[k], sorted, inner)?
+            }
+            out.push('}')
+        }
+    }
+}
+
+priv fn write_str_repr(mut out: Vec<u8>, s: [u8]) {
+    let single = false
+    let double = false
+    for b in s {
+        if b == '\'' {
+            single = true
+        } else if b == '"' {
+            double = true
+        }
+    }
+    let quote: u8 = if single && !double { '"' } else { '\'' }
+    out.push(quote)
+    let i: u64 = 0
+    while i < s.len() {
+        let at = char_at(s, i)
+        let c = at.c
+        if c == quote.to_u32() || c == 0x5c {
+            out.push('\\')
+            out.push(c.to_u8())
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if is_printable(c) {
+            out.push_bytes(s[i..at.next])
+        } else if c < 0x100 {
+            out.push_str("\\x")
+            push_hex(mut out, c, 2)
+        } else if c < 0x10000 {
+            out.push_str("\\u")
+            push_hex(mut out, c, 4)
+        } else {
+            out.push_str("\\U")
+            push_hex(mut out, c, 8)
+        }
+        i = at.next
+    }
+    out.push(quote)
+}
+
+/// The width that `pprint.pformat` fills.
+const PAGE_WIDTH: i64 = 80
+
+priv struct Printer {
+    out: Vec<u8>
+    /// Whether `re` has compiled the pattern of `split_words` before: the first time takes more frames.
+    compiled: bool
+}
+
+/// `pprint.pformat(v)`, called with `frames` Python frames on the stack.
+pub fn pformat(v: V, frames: u64) -> Vec<u8> fails { Err } {
+    let p = Printer { out: [], compiled: false }
+    p.format(v, 0, 0, frames + 3)?
+    let Printer { out, .. } = move p
+    out
+}
+
+priv fn Printer.line_break(mut p: Printer, indent: i64) {
+    p.out.push('\n')
+    for _ in 0..indent {
+        p.out.push(' ')
+    }
+}
+
+/// `PrettyPrinter._format`: on one line when it fits, else one item on a line. `frames` counts its own frame.
+priv fn Printer.format(mut p: Printer, v: V, indent: i64, allowance: i64, frames: u64) fails { Err } {
+    let rep: Vec<u8> = []
+    write_repr(mut rep, v, true, frames + 3)?
+    if char_len(rep).to_i64() <= PAGE_WIDTH - indent - allowance {
+        p.out.push_bytes(rep)
+        return
+    }
+    match v {
+        .Obj { m } => {
+            check_frames(frames + 3)?
+            p.out.push('{')
+            let keys = m.keys_view()
+            let vals = m.values_view()
+            let order = sorted_order(keys)
+            for i in 0..order.len() {
+                if i > 0 {
+                    p.out.push(',')
+                    p.line_break(indent + 1)
+                }
+                let key = str_repr(keys[order[i]])
+                p.out.push_bytes(key)
+                p.out.push_str(": ")
+                let last = i + 1 == order.len()
+                let inner = indent + 1 + char_len(key).to_i64() + 2
+                p.format(vals[order[i]], inner, if last { allowance + 1 } else { 1 }, frames + 3)?
+            }
+            p.out.push('}')
+        }
+        .Arr { items } => {
+            check_frames(frames + 2)?
+            p.out.push('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    p.out.push(',')
+                    p.line_break(indent + 1)
+                }
+                let last = i + 1 == items.len()
+                p.format(items[i], indent + 1, if last { allowance + 1 } else { 1 }, frames + 3)?
+            }
+            p.out.push(']')
+        }
+        .Str { s } => p.format_str(s, move rep, indent, allowance, frames + 1)?,
+        _ => p.out.push_bytes(rep),
+    }
+}
+
+/// `PrettyPrinter._pprint_str`: breaks a long string at line ends and spaces into adjacent literals.
+priv fn Printer.format_str(mut p: Printer, s: [u8], move whole: Vec<u8>, indent: i64, allowance: i64, frames: u64) fails { Err } {
+    check_frames(frames)?
+    if s.is_empty() {
+        p.out.push_bytes(whole)
+        return
+    }
+    let chunks: Vec<Vec<u8>> = []
+    let max_width = PAGE_WIDTH - indent
+    let lines = split_lines(s)
+    let rep: Vec<u8> = []
+    for i in 0..lines.len() {
+        let line = s[lines[i].0..lines[i].1]
+        let last_line = i + 1 == lines.len()
+        rep = str_repr(line)
+        if char_len(rep).to_i64() <= (if last_line { max_width - allowance } else { max_width }) {
+            chunks.push(rep.clone())
+            continue
+        }
+        check_frames(frames + (if p.compiled { 2 } else { 8 }))?
+        p.compiled = true
+        let parts = split_words(line)
+        let from: u64 = 0
+        let to: u64 = 0
+        for j in 0..parts.len() {
+            let end = parts[j]
+            let last = last_line && j + 1 == parts.len()
+            let room = if last { max_width - allowance } else { max_width }
+            if char_len(str_repr(line[from..end])).to_i64() > room {
+                if to > from {
+                    chunks.push(str_repr(line[from..to]))
+                }
+                from = to
+            }
+            to = end
+        }
+        if to > from {
+            chunks.push(str_repr(line[from..to]))
+        }
+    }
+    if chunks.len() == 1 {
+        // The original writes the last line's text here, not the chunk; with one chunk they are the same.
+        p.out.push_bytes(rep)
+        return
+    }
+    for i in 0..chunks.len() {
+        if i > 0 {
+            p.line_break(indent)
+        }
+        p.out.push_bytes(chunks[i])
+    }
+}
+
+/// `s.splitlines(True)`, as start and end offsets.
+priv fn split_lines(s: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let at = char_at(s, i)
+        let c = at.c
+        i = at.next
+        if c == 13 && i < s.len() && s[i] == '\n' {
+            i += 1
+        }
+        if (c >= 10 && c <= 13) || (c >= 0x1c && c <= 0x1e) || c == 0x85 || c == 0x2028 || c == 0x2029 {
+            out.push((start, i))
+            start = i
+        }
+    }
+    if start < s.len() {
+        out.push((start, s.len()))
+    }
+    out
+}
+
+/// The end offset of each match of `\S*\s*` that is not empty.
+priv fn split_words(s: [u8]) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let in_space = false
+    let i: u64 = 0
+    while i < s.len() {
+        let at = char_at(s, i)
+        let space = is_space(at.c)
+        if in_space && !space {
+            ends.push(i)
+        }
+        in_space = space
+        i = at.next
+    }
+    if s.len() > 0 {
+        ends.push(s.len())
+    }
+    ends
+}

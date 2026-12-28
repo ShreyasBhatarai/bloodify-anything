@@ -1,0 +1,78 @@
+namespace jp
+
+/// The first byte of a dict key that is not a string. `merge` can make such keys from a list of pairs. No UTF-8 text
+/// starts with it. A letter for the type follows, and then the value.
+const NOT_TEXT: u8 = 0xff
+
+/// The stored form of a dict key; fails for the values that Python cannot hash.
+pub fn key_bytes(v: V) -> Vec<u8> fails { Err } {
+    let out: Vec<u8> = [NOT_TEXT]
+    match v {
+        .Str { s } => return s.clone(),
+        .Null => out.push('n'),
+        .Bool { b } => out.push(if b { 't' } else { 'f' }),
+        .Int { n } => {
+            out.push('i')
+            out.push_str(n.to_str())
+        }
+        .Flt { x } => {
+            out.push('d')
+            out.push_u64_be(std.f64.to_bits(x))
+        }
+        .Arr { .. } | .Obj { .. } => fail crash("TypeError: unhashable type"),
+        .Expr { .. } => fail crash("an expression reference cannot be a key"),
+    }
+    out
+}
+
+/// The value of a stored key.
+pub fn key_value(k: Vec<u8>) -> V {
+    if k.is_empty() || k[0] != NOT_TEXT {
+        return V.Str { s: k.clone() }
+    }
+    match k[1] {
+        't' => V.Bool { b: true },
+        'f' => V.Bool { b: false },
+        'i' => V.Int { n: std.bigint.BigInt.parse(std.text.from_utf8_slice(k[2..]) ?? "0") ?? std.bigint.BigInt.zero() },
+        'd' => {
+            let bits: u64 = 0
+            for b in k[2..] {
+                bits = (bits << 8) | b.to_u64()
+            }
+            V.Flt { x: std.f64.from_bits(bits) }
+        }
+        _ => V.Null,
+    }
+}
+
+/// The index of the key that Python finds equal: 1, 1.0 and `True` are one key.
+pub fn find_key(m: Map<Vec<u8>, V>, k: Vec<u8>) -> Option<u64> {
+    if m.index_of_opt(k) is .Some(i) {
+        return .Some(i)
+    }
+    if k.is_empty() || k[0] != NOT_TEXT {
+        return .None
+    }
+    let v = key_value(k)
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        if same_or_equal(key_value(keys[i]), v) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `m[k] = v`: a key that is already there keeps its place and its own type.
+pub fn set_key(mut m: Map<Vec<u8>, V>, move k: Vec<u8>, move v: V) {
+    let key = if find_key(m, k) is .Some(i) { m.keys_view()[i].clone() } else { k }
+    m.insert(move key, move v)
+}
+
+/// The text that `json.dumps` writes for a key.
+pub fn key_text(k: Vec<u8>) -> Vec<u8> fails { Err } {
+    match key_value(k) {
+        .Str { s } => s.clone(),
+        other => json_dumps(other, Style.Compact)?,
+    }
+}

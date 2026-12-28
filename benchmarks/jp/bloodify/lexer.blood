@@ -1,0 +1,236 @@
+namespace jp.lexer
+
+/// Token kinds, by the original's names. `Eof` ends every list of tokens.
+@derive(Copy, Eq) pub enum Kind {
+    Eof, Unquoted, Quoted, Literal, Rbracket, Rparen, Comma, Rbrace, Number, Current, Expref, Colon,
+    Pipe, Or, And, Eq, Gt, Lt, Gte, Lte, Ne, Flatten, Star, Filter, Dot, Not, Lbrace, Lbracket, Lparen,
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Eof => "eof", .Unquoted => "unquoted_identifier", .Quoted => "quoted_identifier", .Literal => "literal",
+        .Rbracket => "rbracket", .Rparen => "rparen", .Comma => "comma", .Rbrace => "rbrace", .Number => "number",
+        .Current => "current", .Expref => "expref", .Colon => "colon", .Pipe => "pipe", .Or => "or", .And => "and",
+        .Eq => "eq", .Gt => "gt", .Lt => "lt", .Gte => "gte", .Lte => "lte", .Ne => "ne", .Flatten => "flatten",
+        .Star => "star", .Filter => "filter", .Dot => "dot", .Not => "not", .Lbrace => "lbrace",
+        .Lbracket => "lbracket", .Lparen => "lparen",
+    }
+}
+
+/// How strongly the token binds to what is on its left.
+pub fn Kind.power(k: Kind) -> u64 {
+    match k {
+        .Pipe => 1, .Or => 2, .And => 3,
+        .Eq => 5, .Gt => 5, .Lt => 5, .Gte => 5, .Lte => 5, .Ne => 5,
+        .Flatten => 9, .Star => 20, .Filter => 21, .Dot => 40, .Not => 45, .Lbrace => 50, .Lbracket => 55, .Lparen => 60,
+        _ => 0,
+    }
+}
+
+/// `value` refers to an object: text, an int, or what a literal holds. `start` counts characters.
+@derive(Copy) pub struct Token { kind: Kind, value: u64, start: u64 }
+
+/// The text and a place in it. `now` is `.None` at the end, where `pos` stays on the last character.
+struct Input { s: Vec<u32>, pos: u64, now: Option<u32> }
+
+fn Input.step(mut p: Input) {
+    if p.pos + 1 == p.s.len() {
+        p.now = .None
+    } else {
+        p.pos += 1
+        p.now = .Some(p.s[p.pos])
+    }
+}
+
+fn Input.is(p: Input, c: u32) -> bool { p.now is .Some(n) && n == c }
+
+fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+fn starts_name(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn error(expression: [u32], start: u64, message: [u32]) -> jp.fault.Fault {
+    let text = jp.value.from_str("syntax-error: Bad jmespath expression: ")
+    jp.value.put_all(mut text, message)
+    jp.value.put(mut text, ":\n")
+    jp.value.put_all(mut text, expression)
+    jp.value.put(mut text, "\n")
+    for _i in 0..start { text.push(32) }
+    text.push('^')
+    jp.fault.Fault.Report { text }
+}
+
+fn single(c: u32) -> Option<Kind> {
+    if c == '.' { return .Some(.Dot) }
+    if c == '*' { return .Some(.Star) }
+    if c == ']' { return .Some(.Rbracket) }
+    if c == ',' { return .Some(.Comma) }
+    if c == ':' { return .Some(.Colon) }
+    if c == '@' { return .Some(.Current) }
+    if c == '(' { return .Some(.Lparen) }
+    if c == ')' { return .Some(.Rparen) }
+    if c == '{' { return .Some(.Lbrace) }
+    if c == '}' { return .Some(.Rbrace) }
+    .None
+}
+
+pub fn tokenize(mut h: jp.value.Heap, expression: [u32]) -> Vec<Token> fails { jp.fault.Fault } {
+    if expression.is_empty() {
+        fail jp.fault.Fault.Crash { why: "Invalid JMESPath expression: cannot be empty." }
+    }
+    let p = Input { s: expression.to_vec(), pos: 0, now: .Some(expression[0]) }
+    let out: Vec<Token> = []
+    while p.now is .Some(c) {
+        let start = p.pos
+        if single(c) is .Some(kind) {
+            out.push(Token { kind, value: h.add(.Str([c])), start })
+            p.step()
+        } else if starts_name(c) {
+            let name: Vec<u32> = []
+            while p.now is .Some(n) {
+                if !starts_name(n) && !is_digit(n) { break }
+                name.push(n)
+                p.step()
+            }
+            out.push(Token { kind: .Unquoted, value: h.add(.Str(move name)), start })
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            p.step()
+        } else if c == '[' {
+            p.step()
+            if p.is(']') {
+                p.step()
+                out.push(Token { kind: .Flatten, value: h.text("[]"), start })
+            } else if p.is('?') {
+                p.step()
+                out.push(Token { kind: .Filter, value: h.text("[?"), start })
+            } else {
+                out.push(Token { kind: .Lbracket, value: h.text("["), start })
+            }
+        } else if c == '\'' {
+            let raw = until(mut p, '\'')?
+            out.push(Token { kind: .Literal, value: h.add(.Str(unescape(raw, '\''))), start })
+        } else if c == '|' {
+            out.push(one_or_two(mut h, mut p, '|', .Or, .Pipe))
+        } else if c == '&' {
+            out.push(one_or_two(mut h, mut p, '&', .And, .Expref))
+        } else if c == '`' {
+            let value = literal(mut h, mut p)?
+            out.push(Token { kind: .Literal, value, start })
+        } else if is_digit(c) || c == '-' {
+            let digits = ""
+            digits.push_byte(c.to_u8())
+            p.step()
+            while p.now is .Some(n) {
+                if !is_digit(n) { break }
+                digits.push_byte(n.to_u8())
+                p.step()
+            }
+            if digits == "-" { fail error(expression, start, jp.value.from_str("Unknown token '-'")) }
+            let .Some(n) = jp.number.parse_int(digits) else {
+                fail jp.fault.Fault.Crash { why: "Exceeds the limit (4300 digits) for integer string conversion" }
+            }
+            out.push(Token { kind: .Number, value: h.add(jp.value.from_num(move n)), start })
+        } else if c == '"' {
+            let value = quoted(mut h, mut p)?
+            out.push(Token { kind: .Quoted, value, start })
+        } else if c == '<' {
+            out.push(one_or_two(mut h, mut p, '=', .Lte, .Lt))
+        } else if c == '>' {
+            out.push(one_or_two(mut h, mut p, '=', .Gte, .Gt))
+        } else if c == '!' {
+            out.push(one_or_two(mut h, mut p, '=', .Ne, .Not))
+        } else if c == '=' {
+            p.step()
+            if !p.is('=') { fail error(expression, start, jp.value.from_str("Unknown token '='")) }
+            out.push(Token { kind: .Eq, value: h.text("=="), start })
+            p.step()
+        } else {
+            let message = jp.value.from_str("Unknown token ")
+            message.push(c)
+            fail error(expression, start, message)
+        }
+    }
+    out.push(Token { kind: .Eof, value: h.text(""), start: expression.len() })
+    out
+}
+
+/// A token of one character, or of two when the next one is `second`.
+fn one_or_two(mut h: jp.value.Heap, mut p: Input, second: u32, two: Kind, one: Kind) -> Token {
+    let start = p.pos
+    let text: Vec<u32> = [p.s[start]]
+    p.step()
+    if !p.is(second) { return Token { kind: one, value: h.add(.Str(move text)), start } }
+    p.step()
+    text.push(second)
+    Token { kind: two, value: h.add(.Str(move text)), start }
+}
+
+/// The text up to the closing delimiter, with its backslashes. Moves past the delimiter.
+fn until(mut p: Input, delimiter: u32) -> Vec<u32> fails { jp.fault.Fault } {
+    let start = p.pos
+    let out: Vec<u32> = []
+    p.step()
+    while !p.is(delimiter) {
+        if p.is('\\') {
+            out.push('\\')
+            p.step()
+        }
+        let .Some(c) = p.now else {
+            let message = jp.value.from_str("Unclosed ")
+            message.push(delimiter)
+            jp.value.put(mut message, " delimiter")
+            fail error(p.s, start, message)
+        }
+        out.push(c)
+        p.step()
+    }
+    p.step()
+    out
+}
+
+/// Python's s.replace("\\" + mark, mark).
+fn unescape(s: [u32], mark: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' && i + 1 < s.len() && s[i + 1] == mark { i += 1 }
+        out.push(s[i])
+        i += 1
+    }
+    out
+}
+
+/// JSON between backquotes. Text that is not JSON is taken as a string, if it can be one.
+fn literal(mut h: jp.value.Heap, mut p: Input) -> u64 fails { jp.fault.Fault } {
+    let start = p.pos
+    let raw = until(mut p, '`')?
+    let text = unescape(raw, '`')
+    try { return jp.json.loads(mut h, text)? } catch {
+        jp.json.Bad { why, deep } => { if deep { fail jp.fault.Fault.Crash { why } } }
+    }
+    let quoted: Vec<u32> = ['"']
+    let leading = true
+    for c in text {
+        if leading && jp.unicode.is_space(c) { continue }
+        leading = false
+        quoted.push(c)
+    }
+    quoted.push('"')
+    try { jp.json.loads(mut h, quoted)? } catch {
+        jp.json.Bad { .. } => {
+            let message = jp.value.from_str("Bad token ")
+            jp.value.put_all(mut message, text)
+            fail error(p.s, start, message)
+        }
+    }
+}
+
+fn quoted(mut h: jp.value.Heap, mut p: Input) -> u64 fails { jp.fault.Fault } {
+    let start = p.pos
+    let raw = until(mut p, '"')?
+    let text: Vec<u32> = ['"']
+    jp.value.put_all(mut text, raw)
+    text.push('"')
+    try { jp.json.loads(mut h, text)? } catch {
+        jp.json.Bad { why, .. } => fail error(p.s, start, jp.value.from_str(why)),
+    }
+}

@@ -1,0 +1,227 @@
+namespace jp
+
+/// One code point read from UTF-8 that may hold lone surrogates, and the index after it.
+@derive(Copy)
+pub struct Scalar {
+    c: u32
+    next: u64
+}
+
+/// Reads the code point at `i` of text that this program built (always well formed).
+pub fn char_at(s: [u8], i: u64) -> Scalar {
+    let b = s[i].to_u32()
+    if b < 0x80 {
+        Scalar { c: b, next: i + 1 }
+    } else if b < 0xe0 {
+        Scalar { c: ((b & 0x1f) << 6) | tail_bits(s, i + 1), next: i + 2 }
+    } else if b < 0xf0 {
+        Scalar { c: ((b & 0x0f) << 12) | (tail_bits(s, i + 1) << 6) | tail_bits(s, i + 2), next: i + 3 }
+    } else {
+        let high = ((b & 0x07) << 18) | (tail_bits(s, i + 1) << 12)
+        Scalar { c: high | (tail_bits(s, i + 2) << 6) | tail_bits(s, i + 3), next: i + 4 }
+    }
+}
+
+priv fn tail_bits(s: [u8], i: u64) -> u32 {
+    s[i].to_u32() & 0x3f
+}
+
+/// Appends a code point, surrogates included.
+pub fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (c & 0x3f)).to_u8())
+    }
+}
+
+/// `len(s)`: the number of code points.
+pub fn char_len(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s {
+        if (b & 0xc0) != 0x80 {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn chars_of(s: [u8]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let at = char_at(s, i)
+        out.push(at.c)
+        i = at.next
+    }
+    out
+}
+
+/// The text of `chars[from..to]`.
+pub fn text_of(chars: [u32], from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(to - from)
+    for i in from..to {
+        push_char(mut out, chars[i])
+    }
+    out
+}
+
+/// The length of the well-formed UTF-8 sequence at `i`, 0 when there is none.
+priv fn sequence_len(d: [u8], i: u64) -> u64 {
+    let b = d[i]
+    if b < 0x80 {
+        return 1
+    }
+    let n: u64 = if b >= 0xc2 && b < 0xe0 { 2 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xf0 && b < 0xf5 { 4 } else { 0 }
+    if n == 0 || d.len() - i < n {
+        return 0
+    }
+    for k in 1..n {
+        if (d[i + k] & 0xc0) != 0x80 {
+            return 0
+        }
+    }
+    let second = d[i + 1]
+    let bad = (b == 0xe0 && second < 0xa0) || (b == 0xed && second >= 0xa0) || (b == 0xf0 && second < 0x90) || (b == 0xf4 && second >= 0x90)
+    if bad { 0 } else { n }
+}
+
+/// Decodes UTF-8. A bad byte becomes a lone surrogate when `escape` is on (`surrogateescape`), and fails otherwise.
+pub fn decode(d: [u8], escape: bool) -> Vec<u8> fails { Err } {
+    let out = Vec.with_capacity<u8>(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let n = sequence_len(d, i)
+        if n > 0 {
+            out.push_bytes(d[i..i + n])
+            i += n
+        } else if escape {
+            push_char(mut out, 0xdc00 + d[i].to_u32())
+            i += 1
+        } else {
+            fail crash("UnicodeDecodeError: 'utf-8' codec can't decode the input")
+        }
+    }
+    out
+}
+
+/// Encodes text for standard output: with `escape`, U+DC80 to U+DCFF give back their byte. Any other surrogate fails.
+pub fn encode(s: [u8], escape: bool) -> Vec<u8> fails { Err } {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == 0xed && s[i + 1] >= 0xa0 {
+            let c = char_at(s, i).c
+            if !escape || c < 0xdc80 || c > 0xdcff {
+                fail crash("UnicodeEncodeError: 'utf-8' codec can't encode a surrogate")
+            }
+            out.push((c - 0xdc00).to_u8())
+            i += 3
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// Encodes text for standard error, where a surrogate is written as `\udcff` (`backslashreplace`).
+pub fn encode_err(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == 0xed && s[i + 1] >= 0xa0 {
+            out.push_str("\\u")
+            push_hex(mut out, char_at(s, i).c, 4)
+            i += 3
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// Appends `x` in lowercase hex with at least `width` digits.
+pub fn push_hex(mut out: Vec<u8>, x: u32, width: u32) {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    let k = width
+    while k > 0 {
+        k -= 1
+        out.push(digits[((x >> (4 * k)) & 0xf).to_u64()])
+    }
+}
+
+/// Whether `c` is in one of the sorted ranges, stored as first and last code points.
+priv fn in_ranges(ranges: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = ranges.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > ranges[2 * mid + 1] {
+            lo = mid + 1
+        } else if c < ranges[2 * mid] {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// `str.isprintable` for one character.
+pub fn is_printable(c: u32) -> bool {
+    if c < 0x7f { c >= 0x20 } else { !in_ranges(NOT_PRINTABLE, c) }
+}
+
+/// `str.isspace` for one character.
+pub fn is_space(c: u32) -> bool {
+    in_ranges(SPACES, c)
+}
+
+/// The value of a decimal digit of any script.
+pub fn digit_value(c: u32) -> Option<u32> {
+    for zero in DIGIT_ZEROS {
+        if c >= zero && c < zero + 10 {
+            return .Some(c - zero)
+        }
+    }
+    .None
+}
+
+/// `s.lstrip()`.
+pub fn strip_left(s: [u8]) -> Vec<u8> {
+    let i: u64 = 0
+    while i < s.len() {
+        let at = char_at(s, i)
+        if !is_space(at.c) {
+            break
+        }
+        i = at.next
+    }
+    s[i..].to_vec()
+}
+
+/// `s.replace("\\" + quote, quote)`.
+pub fn unescape_quote(s: [u8], quote: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' && i + 1 < s.len() && s[i + 1] == quote {
+            i += 1
+        }
+        out.push(s[i])
+        i += 1
+    }
+    out
+}

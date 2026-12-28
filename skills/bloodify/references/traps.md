@@ -123,7 +123,9 @@ test "spaces" {
   `\n`; `read_text` in Blood changes nothing. Python's `sys.stdin` differs from a file: on macOS and Linux it
   splits only at `\n` and leaves every `\r` in place.
 - **Bytes that are not UTF-8.** `read_text` fails with `std.Malformed`. Python raises, but JavaScript and Go
-  carry on, often with `U+FFFD`. A bad byte in an argument has already become `U+FFFD` in `std.os.args()`.
+  carry on, often with `U+FFFD`. A bad byte in an argument has already become `U+FFFD` in `std.os.args()`;
+  `std.os.arg_bytes(0)` gives the first argument's bytes unchanged. `std.json.decode` also turns half of a surrogate
+  pair, such as `"\udcff"`, into `U+FFFD`.
 
 ## Order
 

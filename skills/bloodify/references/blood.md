@@ -131,6 +131,8 @@ test "largest first, ties in order of appearance" {
 ```
 
 - `std.os.args()` does not include the program name: the first argument is `[0]`.
+- `let xs = [1i64]` makes an array of fixed size, which has no `push`. For a list that grows, write
+  `let xs: Vec<i64> = [1]`.
 - The value `main` returns is the exit code. `write_out` adds no newline; `eprintln` does.
 - `provide { std.sys.Host }` supplies files, stdin, environment and clock. Do it once, in `main`.
 - Collecting all output and writing it at the end is simplest. If the original prints some lines and then

@@ -23,6 +23,10 @@ settles it.
   rules for the sign of zero, so record cases with zero and with negative numbers.
 - **Decimal types** (`decimal.Decimal`, `BigDecimal`, big.js) keep trailing zeros, have a precision limit
   and choose a rounding mode. Do not port them to `f64`. Use `BigInt` plus a scale, and match the mode.
+- **Python's rules, ready to copy.** `helpers/pydecimal.blood`, next to this folder, has `Decimal` with all of the
+  above, `f"{x:,.2f}"` and similar formats, and `str()` and `round(x, 2)` of a float.
+- **Adding floats.** Since 3.12, Python's `sum()` of floats corrects rounding errors as it goes: `sum([0.1] * 10)` is `1.0`,
+  but adding one by one, in Blood, older Pythons or a Python loop, gives `0.9999999999999999`.
 - **Rounding to a whole number.** Python's `round(2.5)` is 2 (even); Ruby's is 3; JavaScript's
   `Math.round(-2.5)` is -2 (towards positive infinity). Blood's `std.f64.round` goes away from zero and
   `std.f64.round_ties_even` goes to even.
@@ -72,8 +76,9 @@ test "floor division" {
   a character. Negative positions have no meaning in Blood.
 - **Case.** `std.text.lower` and `upper` map one character to one. Python, JavaScript and Ruby also expand:
   `"ß".upper()` is `SS`. Python and JavaScript lower a final `Σ` to `ς`; Blood always gives `σ`. Python's
-  `casefold` goes further still (`ß` becomes `ss`), and Blood has no equivalent that we know of.
-  If the original has `casefold`, generate a table from it with a script and put the table in the port.
+  `casefold` goes further still (`ß` becomes `ss`). Blood's `std.text.fold_char` and `eq_fold` map one character to
+  one, so they leave `ß` alone, and their Unicode version (18.0 in Blood 0.0.25) is newer than Python's. For
+  `casefold` and `lower` as Python 3.14 has them, copy `helpers/pycase.blood` and `pycase_tables.blood`.
 - **Trimming.** `.trim()` removes only space, `\t`, `\n`, `\f` and `\r`. Python's `strip()` and JavaScript's
   `trim()` also remove `\v` and Unicode spaces such as the no-break space; Python adds `\x1c` to `\x1f`. A
   byte-order mark stays when a file is read, and only JavaScript's `trim()` removes it.
@@ -135,6 +140,9 @@ test "spaces" {
 
 ## JSON and CSV
 
+For a Python original, copy `helpers/pyjson.blood` or `helpers/pycsv.blood`: they follow all of the Python rules here,
+with the same error texts.
+
 - **JSON spacing and keys.** Python's `json.dumps` puts a space after `:` and `,`. JavaScript and Ruby's
   `JSON.generate` do not. Go sorts map keys. Blood writes compact JSON in field order.
 - **JSON escapes.** Blood leaves non-ASCII text, `\x7f` and `/` as they are, and writes other control
@@ -158,7 +166,8 @@ test "escapes" {
 
 - **CSV reading.** Splitting at commas is not enough: quotes can hold commas, line breaks and doubled quotes,
   and libraries disagree about a quote in the middle of a field, blank lines and spaces after a comma.
-  Python's `csv.reader` raises an error for a lone `\r` outside quotes and for a field over 131,072 characters.
+  Python's `csv.reader` raises an error for a field over 131,072 characters. A lone `\r` outside quotes ends the row in a
+  file opened with `newline=""` or with no `newline`, but is an error when it comes from `sys.stdin`.
 - **CSV writing.** Python's `csv.writer` ends lines with `\r\n`, quotes only where needed, and writes a row
   with one empty field as `""`.
 

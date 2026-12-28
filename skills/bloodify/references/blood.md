@@ -316,7 +316,7 @@ test "errors" {
 
 `std.json.encode` of a struct writes compact JSON with keys in field order. If the original's layout
 differs (spaces after `:` and `,`, sorted keys, `\u` escapes), build the text yourself and use
-`std.json.encode(s)` for each string.
+`std.json.encode(s)` for each string. For JSON as Python writes it, copy `helpers/pyjson.blood` (see SKILL.md).
 
 ```blood
 @derive(std.Json) struct Point { x: i64, label: str }
@@ -414,5 +414,5 @@ When an error is unclear, fix the first one and run `check` again: later ones ar
 The standard library covers most command-line apps, and it is built in. Blood's own packages (`csv`,
 `regex`, `decimal`, `toml`, `yaml` and more, listed by `bloodify blood -- guide packages`) are downloaded
 by `bloodify blood -- pkg add NAME`. Bloodify's Docker mode has no network, so there that step fails:
-write the small part you need. A package also has its own rules for odd input, which may not be the
-original's; check it on real cases like any other code.
+copy a helper (see SKILL.md) or write the small part you need. A package also has its own rules for odd input,
+which may not be the original's; check it on real cases like any other code.

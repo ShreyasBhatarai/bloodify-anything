@@ -106,6 +106,21 @@ bloodify blood -- test
 Fix the errors before starting the next unit. Port what the code does, not what its names or comments say.
 Do not call the original, or any other language, from the port.
 
+**Copy instead of rewriting.** `helpers/`, next to this file, has tested Blood for the parts of Python that ports
+most often get wrong. When the original uses one of these, copy the files into the port as they are, with
+their `_tests.blood`. They need no other setup: call `pyjson.loads(text)?` from any file.
+
+| The original uses | Copy |
+|---|---|
+| `json.loads`, `json.dumps` | `pyjson.blood` |
+| `str.casefold`, `str.lower` | `pycase.blood` and `pycase_tables.blood` |
+| `Decimal`, or `f"{x:,.2f}"`, `str(x)` and `round(x, 2)` for a float | `pydecimal.blood` |
+| `csv.reader`, `csv.writer` | `pycsv.blood` |
+
+They match Python 3.14. The comment at the top of each file says how to call it, what differs in older Pythons and
+what it leaves out: read it first, and record cases for whatever the app uses. For `f"{x:.2f}"` alone,
+`std.text.fmt_f64_fixed_ties_even(x, 2)` is enough.
+
 ### 6. Check
 
 Build and compare as soon as one command works from end to end, then after each unit:

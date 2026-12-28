@@ -205,6 +205,7 @@ def test_titles():
     assert said("a\nb", "a")[1] == "stdout: only the original has a line 2"
     assert said("a", "a", code=3)[1] == "exit code 3 instead of 0"
     assert said("a", "a", files={"x": None})[1] == "file 'x' is created, changed or deleted on one side only"
+    assert said("a", "a", files={"x": ""})[1] == "file 'x' is created, changed or deleted on one side only"  # empty
     kinds = [said(a, b)[0] for a, b in (("x", "x\u2028"), ("x", "x\x85"), ("1.5", "1.6"), ("22.5", "22.9"), ("a b", "a  b"))]
     assert kinds[0] == kinds[1] != kinds[2] == kinds[3] != kinds[4], kinds
 

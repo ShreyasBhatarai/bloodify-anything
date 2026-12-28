@@ -174,7 +174,7 @@ def first_difference(a, b):
 
 def changed_file(o, p):
     """Name of the first file that differs, and its contents on each side (None: deleted or untouched)."""
-    name = next(k for k in sorted({*o["files"], *p["files"]}) if o["files"].get(k, "") != p["files"].get(k, ""))
+    name = next(k for k in sorted({*o["files"], *p["files"]}) if o["files"].get(k, ...) != p["files"].get(k, ...))
     return name, *(None if r["files"].get(name) is None else text(r["files"][name]) for r in (o, p))
 
 

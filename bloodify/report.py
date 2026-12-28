@@ -29,7 +29,7 @@ def show(f):
             if o[field] != p[field]:
                 lines.append(f"  {'stdout' if field == 'out' else 'stderr'}: {quoted(text(r[field]))}")
         for k in sorted({*o["files"], *p["files"]}):
-            if o["files"].get(k, "") != p["files"].get(k, ""):
+            if o["files"].get(k, ...) != p["files"].get(k, ...):  # "" is an empty file
                 v = r["files"].get(k, "")
                 lines.append(f"  file {ascii(k)}: " + ("deleted" if v is None else quoted(text(v)) if k in r["files"]
                                                         else "unchanged or not created"))

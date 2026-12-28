@@ -59,6 +59,16 @@ any language with common quotes; it is not a parser, so it misses some and picks
 original's command are read, 1 MB of each, and nothing from a compiled program. The same seed, cases and source
 give the same inputs, unless a found mismatch was shrunk and saved in between.
 
+Measured on 34 planted mistakes in 6 small Python programs, 500 inputs each, seeds 1 to 10: 203 of 340 searches
+found the mistake, 97 without the values from the source. Most often missed: words that have to land in one exact
+place, words that only an argument can hold (the safety rule below), and flags that no recorded case uses.
+
+Coverage was tried and left out: note which steps between lines of a Python original each input takes, and vary
+further from inputs that took a new one. It found 202 where the source values alone found 201 at 500 inputs, and 258
+against 248 at 1,200. But it needs one more run of the original for each input (82 ms, where the original
+takes 53 ms), and in the time of 500 inputs with it, about 1,200 can be tried without. It did help with a mistake
+that needs two steps, so it may be worth another look for large programs, which were not measured.
+
 ## Safety
 Varied inputs change only stdin, file contents and arguments that are neither paths nor flags. Never invent absolute paths.
 Strings from the source that look like a path, a file name or a flag are not used. The others go into stdin and

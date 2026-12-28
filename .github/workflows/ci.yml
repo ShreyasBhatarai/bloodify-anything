@@ -40,6 +40,7 @@ jobs:
       - run: echo "$PWD/bin" >> "$GITHUB_PATH"
       - run: bloodify setup
       - run: python3 tests/test_toolchain.py
+      - run: python3 tests/test_helpers.py
       - name: Build the port and compare it with the original
         working-directory: examples/stock
         run: |

@@ -1,0 +1,117 @@
+namespace compare
+
+// Runs the helpers for tests/test_helpers.py. Not part of any port.
+// Each line of stdin is one JSON list of texts, and each line of the answer is one JSON text.
+
+fn answer(a: Vec<str>) -> str {
+    match a[0] {
+        "json" => json(a),
+        "decimal" => decimal(a),
+        "float" => float(a),
+        "read" => read(a),
+        "write" => write(a),
+        "casefold" => pycase.casefold(a[1]),
+        "lower" => pycase.lower(a[1]),
+        "characters" => characters(std.num.parse_u32(a[1]) ?? 0),
+        _ => "unknown ${a[0]}",
+    }
+}
+
+fn json(a: Vec<str>) -> str {
+    let style = pyjson.Style {
+        ensure_ascii: a[2].contains("a"),
+        sort_keys: a[2].contains("s"),
+        indent: if a[2].contains("i") { .Some(a[3].clone()) } else { .None },
+        comma: if a[2].contains("c") { .Some(a[4].clone()) } else { .None },
+        colon: a[5].clone(),
+    }
+    try {
+        let out = pyjson.dumps(pyjson.loads(a[1])?, style)
+        if pyjson.has_surrogate(out) { "surrogate" } else { "= $out" }
+    } catch { e => "! ${e.text()}" }
+}
+
+fn decimal(a: Vec<str>) -> str {
+    try {
+        let x = pydecimal.parse(a[2])?
+        if a[1] == "format" { return if pydecimal.good_spec(a[3]) { pydecimal.format(x, a[3]) } else { "bad spec" } }
+        let modes: Vec<pydecimal.Rounding> = [.Ceiling, .Down, .Floor, .HalfDown, .HalfEven, .HalfUp, .Up]
+        if a[1] == "cmp" {
+            let order = pydecimal.cmp(x, pydecimal.parse(a[3])?)?
+            return if order is .Less { "-1" } else if order is .Equal { "0" } else { "1" }
+        }
+        pydecimal.Dec.text(match a[1] {
+            "add" => pydecimal.add(x, pydecimal.parse(a[3])?)?,
+            "sub" => pydecimal.sub(x, pydecimal.parse(a[3])?)?,
+            "mul" => pydecimal.mul(x, pydecimal.parse(a[3])?)?,
+            "div" => pydecimal.div(x, pydecimal.parse(a[3])?)?,
+            "neg" => pydecimal.neg(x)?,
+            "abs" => pydecimal.abs(x)?,
+            "normalize" => pydecimal.normalize(x)?,
+            "quantize" => pydecimal.quantize(x, std.num.parse_i64(a[3]) ?? 0, modes[number(a[4])])?,
+            _ => x,
+        })
+    } catch { e => e.text() }
+}
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// The float comes as its 64 bits, so that no reader or printer stands in between.
+fn float(a: Vec<str>) -> str {
+    let x = std.f64.from_bits(number(a[2]))
+    match a[1] {
+        "exact" => pydecimal.Dec.text(pydecimal.from_float(x)),
+        "round" => pydecimal.format_float(pydecimal.round_float(x, number(a[3])), ""),
+        _ => if pydecimal.good_spec(a[3]) { pydecimal.format_float(x, a[3]) } else { "bad spec" },
+    }
+}
+
+fn read(a: Vec<str>) -> str {
+    let source: pycsv.Source = if a[2] == "file" { .File } else if a[2] == "text" { .Text } else { .Stdin }
+    let t = pycsv.read(a[1], source, std.text.scalar_at(a[3], 0), a[4] == "")
+    let out = std.text.join([std.json.encode(r) for r in t.rows], "")
+    if t.error is .Some(e) { "$out! $e" } else { out }
+}
+
+/// A cell starts with # if it is a number.
+fn write(a: Vec<str>) -> str {
+    let quoting: Vec<pycsv.Quoting> = [.Minimal, .All, .NonNumeric, .None]
+    let style = pycsv.Style { delimiter: std.text.scalar_at(a[1], 0), quoting: quoting[number(a[2])], line_end: a[3].clone() }
+    let cells: Vec<pycsv.Cell> = []
+    for i in 4..a.len() {
+        let text = a[i][1..a[i].len()].clone()
+        cells.push(if a[i].starts_with("#") { .Number(text) } else { .Text(text) })
+    }
+    try { pycsv.mixed_row(cells, style)? } catch { e => "! ${e.why}" }
+}
+
+/// For each of 4096 characters: how it folds and lowers, if it changes, and what it does to a sigma beside it.
+fn characters(from: u32) -> str {
+    let out = ""
+    let sigma = ""
+    for n in from..from + 4096 {
+        if n >= 0xd800 && n < 0xe000 { continue }
+        let c = std.text.from_scalar(n)
+        let fold = pycase.casefold(c)
+        let low = pycase.lower(c)
+        if fold != c || low != c { out.push("$c$fold/$low ") }
+        let bits: u64 = 0
+        for s in ["${c}Σ", "A${c}Σ", "AΣ$c", "AΣ${c}A"] {
+            bits = bits * 2 + (if pycase.lower(s).contains("ς") { 1 } else { 0 })
+        }
+        sigma.push_u64(bits)
+        sigma.push(",")
+    }
+    "$out$sigma"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let out = ""
+    for line in text.lines() {
+        out.push(std.json.encode(answer(std.json.decode<Vec<str>>(line)?)))
+        out.push("\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}

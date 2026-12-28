@@ -1,0 +1,36 @@
+namespace pydecimal
+
+fn show(s: str) -> str { try { Dec.text(parse(s)?) } catch { e => e.text() } }
+fn dec(s: str) -> Dec { parse(s) ?? Dec { special: "NaN" } }
+
+test "pydecimal reads and writes like Python" {
+    assert show(" 1_0.50 ") == "10.50" && show("-0") == "-0" && show("1e5") == "1E+5" && show("٣.5") == "3.5"
+    assert show("0.0000001") == "1E-7" && show("0.000001") == "0.000001" && show("-inf") == "-Infinity"
+    assert show("1,5") == "[<class 'decimal.ConversionSyntax'>]" && show("nan007") == "NaN7"
+    assert Dec.text(from_float(0.1)) == "0.1000000000000000055511151231257827021181583404541015625"
+}
+
+test "pydecimal rounds" {
+    let modes: Vec<Rounding> = [.HalfEven, .HalfUp, .HalfDown, .Up, .Down, .Ceiling, .Floor]
+    let out = std.text.join([Dec.text(quantize(dec("-2.665"), 2, m)?) for m in modes], " ")
+    assert out == "-2.66 -2.67 -2.66 -2.67 -2.66 -2.66 -2.67"
+    assert Dec.text(quantize(dec("-0.001"), 2, .HalfUp)?) == "-0.00"
+    assert Dec.text(quantize(dec("1234"), -2, .HalfUp)?) == "1.2E+3"
+    assert (try { Dec.text(quantize(dec("1e30"), 2, .HalfUp)?) } catch { e => e.text() }) == "[<class 'decimal.InvalidOperation'>]"
+}
+
+test "pydecimal calculates" {
+    assert Dec.text(add(dec("0.10"), dec("0.2"))?) == "0.30" && Dec.text(sub(dec("1.0"), dec("1.00"))?) == "0.00"
+    assert Dec.text(mul(dec("-1.10"), dec("0"))?) == "-0.00" && Dec.text(div(dec("1"), dec("3"))?) == "0.3333333333333333333333333333"
+    assert Dec.text(div(dec("10.0"), dec("4"))?) == "2.5" && Dec.text(normalize(dec("100"))?) == "1E+2"
+    assert cmp(dec("1.0"), dec("1.00"))? is .Equal && cmp(dec("-2"), dec("-1"))? is .Less
+}
+
+test "pydecimal formats" {
+    assert format(dec("1234567.125"), ",.2f") == "1,234,567.12" && format(dec("-5"), "*^+9.1f") == "**-5.0***"
+    assert format(dec("0.1234"), ".1%") == "12.3%" && format(dec("1234567"), ",") == "1,234,567"
+    assert format_float(0.125, ".2f") == "0.12" && format_float(-0.001, "08.2f") == "-0000.00"
+    assert format_float(1e16, "") == "1e+16" && format_float(100000.0, "") == "100000.0" && format_float(1e-5, "") == "1e-05"
+    assert format_float(1234.5, ".3g") == "1.23e+03" && format_float(0.256, ".1%") == "25.6%"
+    assert round_float(2.675, 2) == 2.67 && !good_spec("abc") && !good_spec("010,.2f")
+}

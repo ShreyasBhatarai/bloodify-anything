@@ -1,0 +1,24 @@
+namespace pycsv
+
+fn show(t: Table) -> str {
+    let out = ""
+    for r in t.rows { out.push("<${std.text.join(r, "|")}>") }
+    if t.error is .Some(e) { out.push(" $e") }
+    out
+}
+
+test "pycsv reads like Python" {
+    let text = "a,\"b,\"\"c\",\"d\ne\"\n\n \"x\",y\"z\n\"open"
+    assert show(read(text, .File, ',', true)) == "<a|b,\"c|d\ne><>< \"x\"|y\"z><open>"
+    assert show(read("a\rb\r\nc", .File, ',', true)) == "<a><b><c>" && show(read("a\rb", .Text, ',', true)) == "<a><b>"
+    assert show(read("x\na\rb", .Stdin, ',', true)).starts_with("<x> new-line character seen in unquoted field")
+    assert show(read("a;\"b;c\"", .File, ';', false)) == "<a|\"b|c\">"
+}
+
+test "pycsv writes like Python" {
+    assert row(["a", "b,c", "d\"e", "", " f\n"], Style {})? == "a,\"b,c\",\"d\"\"e\",,\" f\n\"\r\n"
+    assert row([""], Style {})? == "\"\"\r\n" && row([], Style {})? == "\r\n"
+    assert row(["a,b", "c"], Style { delimiter: '\t', quoting: .All, line_end: "\n" })? == "\"a,b\"\t\"c\"\n"
+    assert mixed_row([.Number("1.5"), .Text("x")], Style { quoting: .NonNumeric })? == "1.5,\"x\"\r\n"
+    assert (try { row(["a,b"], Style { quoting: .None })? } catch { e => e.why.clone() }) == "need to escape, but no escapechar set"
+}

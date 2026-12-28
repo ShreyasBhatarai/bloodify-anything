@@ -1,0 +1,365 @@
+namespace pyjson
+
+// JSON as Python's json module reads and writes it. Checked against Python 3.14 by tests/test_helpers.py.
+//
+// loads(text)          the value, or the same error text as json.loads. NaN, Infinity, whole numbers of any
+//                      size, repeated keys (the last value wins, in the first one's place), lone surrogates.
+// dumps(value, style)  the same text as json.dumps with ensure_ascii, sort_keys, indent and separators.
+//
+// Different from Python:
+// - A `str` cannot hold a lone surrogate such as "\ud800". It is kept as the private character U+10D800 to
+//   U+10DFFF, and dumps writes it back as \ud800. With ensure_ascii off, Python fails when it prints such
+//   text: call has_surrogate(text) before writing it. Input that really has one of those characters is refused.
+// - More than 1,000 nested lists and objects are refused. Python 3.9 stops at 995, and 3.14 read 50,000.
+// - Keys are always text. Python also takes numbers, True and None as keys and, with sort_keys, puts numbers
+//   in number order before it makes them text.
+// - dumps does not fail for a whole number of more than 4,300 digits. Python does.
+// - Not here: bytes as input, parse_float and the other hooks, allow_nan=False, default=.
+// Older Pythons: before 3.13 a comma before ] is "Expecting value" and one before } is "Expecting property name
+// enclosed in double quotes", both at the bracket. Before 3.11 most releases have no digit limit.
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(std.bigint.BigInt)
+    Float(f64)
+    Str(str)
+    List(Vec<Value>)
+    Dict(Map<str, Value>)
+}
+
+pub enum Bad {
+    /// json.JSONDecodeError, with its msg, lineno, colno and pos.
+    Syntax { msg: str, line: u64, col: u64, pos: u64 }
+    /// A plain ValueError: more than 4,300 digits.
+    LongInt { digits: u64 }
+    /// Python reads this and we do not: see the top of the file.
+    Refused { why: str }
+}
+
+/// Python's str(error).
+pub fn Bad.text(e: Bad) -> str {
+    match e {
+        .Syntax { msg, line, col, pos } => "$msg: line $line column $col (char $pos)",
+        .LongInt { digits } => "Exceeds the limit (4300 digits) for integer string conversion: value has $digits digits; use sys.set_int_max_str_digits() to increase the limit",
+        .Refused { why } => why.clone(),
+    }
+}
+
+/// `indent: .Some("    ")` is Python's indent=4, and `.Some("")` is indent=0.
+/// `comma: .None` is Python's default: "," with an indent and ", " without.
+pub struct Style {
+    ensure_ascii: bool = true
+    sort_keys: bool = false
+    indent: Option<str> = .None
+    comma: Option<str> = .None
+    colon: str = ": "
+}
+
+const MAX_DEPTH: u64 = 1000
+
+pub fn loads(s: str) -> Value fails { Bad } {
+    if s.starts_with("\u{feff}") { fail syntax(s, "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0) }
+    if has_surrogate(s) { fail Bad.Refused { why: "a private character from U+10D800 to U+10DFFF" } }
+    let i = skip(s, 0)
+    let v = value(s, mut i, 0)?
+    i = skip(s, i)
+    if i != s.len() { fail syntax(s, "Extra data", i) }
+    v
+}
+
+/// True if Python could not print or encode this text, because it has a lone surrogate.
+pub fn has_surrogate(s: str) -> bool {
+    let i: u64 = 0
+    while i + 2 < s.len() {
+        if s.byte(i) == 0xf4 && s.byte(i + 1) == 0x8d && s.byte(i + 2) >= 0xa0 { return true }
+        i += 1
+    }
+    false
+}
+
+/// `at` is a byte offset. Python counts characters.
+fn syntax(s: str, msg: str, at: u64) -> Bad {
+    let line: u64 = 1
+    let col: u64 = 1
+    let pos: u64 = 0
+    for i in 0..at {
+        let c = s.byte(i)
+        if c & 0xc0 != 0x80 { pos += 1; col += 1 }
+        if c == '\n' { line += 1; col = 1 }
+    }
+    Bad.Syntax { msg: msg.clone(), line, col, pos }
+}
+
+fn skip(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\n' || s.byte(i) == '\t' || s.byte(i) == '\r') { i += 1 }
+    i
+}
+
+fn is_at(s: str, i: u64, c: u8) -> bool { i < s.len() && s.byte(i) == c }
+
+fn value(s: str, mut i: u64, depth: u64) -> Value fails { Bad } {
+    if depth > MAX_DEPTH { fail Bad.Refused { why: "more than $MAX_DEPTH nested lists and objects" } }
+    if is_at(s, i, '"') { return .Str(string(s, mut i)?) }
+    if is_at(s, i, '{') { return dict(s, mut i, depth)? }
+    if is_at(s, i, '[') { return list(s, mut i, depth)? }
+    if word(s, mut i, "null") { return .Null }
+    if word(s, mut i, "true") { return .Bool(true) }
+    if word(s, mut i, "false") { return .Bool(false) }
+    if word(s, mut i, "NaN") { return .Float(0.0 / 0.0) }
+    if word(s, mut i, "Infinity") { return .Float(1.0 / 0.0) }
+    if word(s, mut i, "-Infinity") { return .Float(-1.0 / 0.0) }
+    number(s, mut i)?
+}
+
+fn word(s: str, mut i: u64, w: str) -> bool {
+    if !s.matches_at(i, w) { return false }
+    i += w.len()
+    true
+}
+
+fn list(s: str, mut i: u64, depth: u64) -> Value fails { Bad } {
+    let out: Vec<Value> = []
+    i = skip(s, i + 1)
+    if is_at(s, i, ']') { i += 1; return .List(out) }
+    while true {
+        out.push(value(s, mut i, depth + 1)?)
+        i = skip(s, i)
+        if is_at(s, i, ']') { break }
+        if !is_at(s, i, ',') { fail syntax(s, "Expecting ',' delimiter", i) }
+        let comma = i
+        i = skip(s, i + 1)
+        if is_at(s, i, ']') { fail syntax(s, "Illegal trailing comma before end of array", comma) }
+    }
+    i += 1
+    .List(out)
+}
+
+fn dict(s: str, mut i: u64, depth: u64) -> Value fails { Bad } {
+    let out: Map<str, Value> = Map.new()
+    i = skip(s, i + 1)
+    if is_at(s, i, '}') { i += 1; return .Dict(out) }
+    while true {
+        if !is_at(s, i, '"') { fail syntax(s, "Expecting property name enclosed in double quotes", i) }
+        let key = string(s, mut i)?
+        i = skip(s, i)
+        if !is_at(s, i, ':') { fail syntax(s, "Expecting ':' delimiter", i) }
+        i = skip(s, i + 1)
+        let v = value(s, mut i, depth + 1)?
+        out.insert(key, v)
+        i = skip(s, i)
+        if is_at(s, i, '}') { break }
+        if !is_at(s, i, ',') { fail syntax(s, "Expecting ',' delimiter", i) }
+        let comma = i
+        i = skip(s, i + 1)
+        if is_at(s, i, '}') { fail syntax(s, "Illegal trailing comma before end of object", comma) }
+    }
+    i += 1
+    .Dict(out)
+}
+
+fn string(s: str, mut i: u64) -> str fails { Bad } {
+    let begin = i
+    let out = ""
+    i += 1
+    while true {
+        let from = i
+        while i < s.len() && s.byte(i) != '"' && s.byte(i) != '\\' {
+            if s.byte(i) < 0x20 { fail syntax(s, "Invalid control character at", i) }
+            i += 1
+        }
+        out.push(s[from..i])
+        if is_at(s, i, '"') { i += 1; break }
+        if i + 1 >= s.len() { fail syntax(s, "Unterminated string starting at", begin) }
+        let c = s.byte(i + 1)
+        if c == 'u' {
+            let .Some(unit) = hex4(s, i + 2) else { fail syntax(s, "Invalid \\uXXXX escape", i + 1) }
+            i += 6
+            if unit >= 0xd800 && unit < 0xdc00 && s.matches_at(i, "\\u") {
+                if hex4(s, i + 2) is .Some(low) && low >= 0xdc00 && low < 0xe000 {
+                    unit = 0x10000 + (unit - 0xd800) * 1024 + (low - 0xdc00)
+                    i += 6
+                }
+            }
+            out.push_scalar(if unit >= 0xd800 && unit < 0xe000 { unit + 0x100000 } else { unit })
+            continue
+        }
+        let plain: u32 = match c {
+            '"' => 34,
+            '\\' => 92,
+            '/' => 47,
+            'b' => 8,
+            'f' => 12,
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            _ => 0,
+        }
+        if plain == 0 { fail syntax(s, "Invalid \\escape", i) }
+        out.push_scalar(plain)
+        i += 2
+    }
+    out
+}
+
+/// Four hex digits with something after them, which Python also asks for.
+fn hex4(s: str, at: u64) -> Option<u32> {
+    if at + 4 >= s.len() { return .None }
+    let n: u32 = 0
+    for i in at..at + 4 {
+        let c = s.byte(i).to_u32()
+        let d: u32 = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 }
+            else if c >= 65 && c <= 70 { c - 55 } else { return .None }
+        n = n * 16 + d
+    }
+    .Some(n)
+}
+
+fn digits(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+fn number(s: str, mut i: u64) -> Value fails { Bad } {
+    let start = i
+    let first = if is_at(s, i, '-') { i + 1 } else { i }
+    let end = digits(s, first)
+    if end == first { fail syntax(s, "Expecting value", start) }
+    // A leading zero stands alone: "01" is 0 and then extra data.
+    if s.byte(first) == '0' { end = first + 1 }
+    let whole = end
+    if is_at(s, end, '.') && digits(s, end + 1) > end + 1 { end = digits(s, end + 1) }
+    if is_at(s, end, 'e') || is_at(s, end, 'E') {
+        let from = if is_at(s, end + 1, '+') || is_at(s, end + 1, '-') { end + 2 } else { end + 1 }
+        if digits(s, from) > from { end = digits(s, from) }
+    }
+    i = end
+    let text = s[start..end]
+    if end > whole { return .Float(std.num.parse_f64(text) ?? 0.0) }
+    if whole - first > 4300 { fail Bad.LongInt { digits: whole - first } }
+    .Int(std.bigint.BigInt.parse(text) ?? std.bigint.BigInt.zero())
+}
+
+pub fn dumps(v: Value, style: Style) -> str {
+    let out = ""
+    let comma = style.comma ?? (if style.indent is .None { ", " } else { "," })
+    write(mut out, v, style, comma, "\n")
+    out
+}
+
+/// `line` is the line break and indent of the list or object that `v` is in.
+fn write(mut out: str, v: Value, style: Style, comma: str, line: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => out.push(n.to_str()),
+        .Float(x) => out.push(float_text(x)),
+        .Str(s) => quote(mut out, s, style.ensure_ascii),
+        .List(items) => {
+            if items.is_empty() { out.push("[]"); return }
+            let inner = "$line${style.indent ?? ""}"
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(comma) }
+                if style.indent is .Some(_) { out.push(inner) }
+                write(mut out, items[i], style, comma, inner)
+            }
+            if style.indent is .Some(_) { out.push(line) }
+            out.push("]")
+        }
+        .Dict(d) => {
+            if d.is_empty() { out.push("{}"); return }
+            let inner = "$line${style.indent ?? ""}"
+            let keys = d.keys_view()
+            let order = [i for i in 0..keys.len()]
+            if style.sort_keys { order.sort_by({ (a: u64, b: u64) -> Ordering => key_order(keys[a], keys[b]) }) }
+            out.push("{")
+            for n in 0..order.len() {
+                if n > 0 { out.push(comma) }
+                if style.indent is .Some(_) { out.push(inner) }
+                quote(mut out, keys[order[n]], style.ensure_ascii)
+                out.push(style.colon)
+                write(mut out, d.values_view()[order[n]], style, comma, inner)
+            }
+            if style.indent is .Some(_) { out.push(line) }
+            out.push("}")
+        }
+    }
+}
+
+/// By code point, as Python sorts, with a kept surrogate in its real place.
+fn key_order(a: str, b: str) -> Ordering {
+    if !has_surrogate(a) && !has_surrogate(b) { return a.cmp(b) }
+    let x = code_points(a)
+    let y = code_points(b)
+    for i in 0..x.len() {
+        if i == y.len() { return .Greater }
+        if x[i] != y[i] { return x[i].cmp(y[i]) }
+    }
+    x.len().cmp(y.len())
+}
+
+fn code_points(s: str) -> Vec<u32> {
+    [if c >= 0x10d800 && c < 0x10e000 { c - 0x100000 } else { c } for c: u32 in s.chars()]
+}
+
+fn quote(mut out: str, s: str, ensure_ascii: bool) {
+    out.push("\"")
+    for c: u32 in s.chars() {
+        if c == 34 { out.push("\\\"") } else if c == 92 { out.push("\\\\") } else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") } else if c == 9 { out.push("\\t") } else if c == 8 { out.push("\\b") }
+        else if c == 12 { out.push("\\f") } else if c < 32 || (ensure_ascii && c == 127) { unicode_escape(mut out, c) }
+        else if c < 127 || !ensure_ascii { out.push_scalar(c) } else if c < 0x10000 { unicode_escape(mut out, c) }
+        else if c >= 0x10d800 && c < 0x10e000 { unicode_escape(mut out, c - 0x100000) }
+        else {
+            unicode_escape(mut out, 0xd800 + (c - 0x10000) / 1024)
+            unicode_escape(mut out, 0xdc00 + (c - 0x10000) % 1024)
+        }
+    }
+    out.push("\"")
+}
+
+fn unicode_escape(mut out: str, c: u32) {
+    out.push("\\u")
+    out.push(std.text.fmt_hex_u64(c.to_u64(), 4))
+}
+
+/// A float as json.dumps writes it: Python's repr, but NaN and Infinity.
+pub fn float_text(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x == 1.0 / 0.0 { return "Infinity" }
+    if x == -1.0 / 0.0 { return "-Infinity" }
+    let t = "$x"
+    let sign = if t.starts_with("-") { "-" } else { "" }
+    // Blood gives the same shortest digits, but another layout. The value is 0.DIGITS * 10^point.
+    let digits = ""
+    let point: i64 = 0
+    let dot = false
+    for i in sign.len()..t.len() {
+        let c = t.byte(i)
+        if c == '.' { dot = true; continue }
+        if c == 'e' { point += std.num.parse_i64(t[i + 1..t.len()]) ?? 0; break }
+        if c == '0' && digits.is_empty() {
+            if dot { point -= 1 }
+            continue
+        }
+        digits.push_scalar(c.to_u32())
+        if !dot { point += 1 }
+    }
+    digits = digits.trim_matches("0")
+    if digits.is_empty() { return "${sign}0.0" }
+    let n = digits.len().to_i64()
+    if point > 16 || point < -3 {
+        let e = point - 1
+        let size = if e < 0 { "${-e}" } else { "$e" }
+        let rest = if n > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        let pad = if size.len() < 2 { "0" } else { "" }
+        return "$sign${digits[0..1]}${rest}e${if e < 0 { "-" } else { "+" }}$pad$size"
+    }
+    if point <= 0 { return "${sign}0.${std.text.repeat("0", (-point).to_u64())}$digits" }
+    if point >= n { return "$sign$digits${std.text.repeat("0", (point - n).to_u64())}.0" }
+    let p = point.to_u64()
+    "$sign${digits[0..p]}.${digits[p..digits.len()]}"
+}

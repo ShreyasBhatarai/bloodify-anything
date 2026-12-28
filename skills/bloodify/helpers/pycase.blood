@@ -1,0 +1,91 @@
+namespace pycase
+
+// Python's str.casefold and str.lower for all of Unicode 16.0, which is the version in Python 3.14. Copy
+// pycase_tables.blood too. Checked on every character against Python 3.14 by tests/test_helpers.py.
+//
+// casefold(s)   for comparing and sorting without regard to case: "Straße" gives "strasse".
+// lower(s)      with Python's rule for a sigma at the end of a word: "ΟΔΟΣ" gives "οδος".
+//
+// Different from Python:
+// - Older Pythons know fewer letters: 3.13 leaves 27 rare capitals as they are that this changes, and 3.9
+//   leaves 67. Nothing else differed there, but the sigma rule was compared only with 3.14.
+// - Not here: upper, title, capitalize and swapcase. std.text.upper maps one character to one, so it leaves
+//   "ß" alone where Python gives "SS".
+
+pub fn casefold(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        if c < 0x80 { out.push_scalar(if c >= 65 && c <= 90 { c + 32 } else { c }); continue }
+        let i = last_at_or_before(FOLD_WIDE.len(), c, { i => FOLD_WIDE[i].0 })
+        if FOLD_WIDE[i].0 == c {
+            out.push_scalar(FOLD_WIDE[i].1)
+            out.push_scalar(FOLD_WIDE[i].2)
+            if FOLD_WIDE[i].3 != 0 { out.push_scalar(FOLD_WIDE[i].3) }
+        } else {
+            out.push_scalar(mapped(FOLD, c))
+        }
+    }
+    out
+}
+
+pub fn lower(s: str) -> str {
+    if s.contains("Σ") { return lower_sigma(s) }
+    let out = ""
+    for c: u32 in s.chars() { push_lower(mut out, c) }
+    out
+}
+
+fn push_lower(mut out: str, c: u32) {
+    if c < 0x80 {
+        out.push_scalar(if c >= 65 && c <= 90 { c + 32 } else { c })
+    } else if c == 0x130 {
+        out.push("i\u{307}")
+    } else {
+        out.push_scalar(mapped(LOWER, c))
+    }
+}
+
+/// A capital sigma becomes ς after a letter with case, unless such a letter also follows it.
+fn lower_sigma(s: str) -> str {
+    let cs = [c for c: u32 in s.chars()]
+    let out = ""
+    let after_cased = false
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if c == 0x3a3 {
+            out.push(if after_cased && !cased_next(cs, i + 1) { "ς" } else { "σ" })
+        } else {
+            push_lower(mut out, c)
+        }
+        if !within(IGNORED, c) { after_cased = within(CASED, c) }
+    }
+    out
+}
+
+fn cased_next(cs: Vec<u32>, from: u64) -> bool {
+    for i in from..cs.len() {
+        if !within(IGNORED, cs[i]) { return within(CASED, cs[i]) }
+    }
+    false
+}
+
+/// The last of `n` ascending entries that is not above `c`, or the first entry.
+fn last_at_or_before(n: u64, c: u32, start: u64 -> u32) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if start(mid) <= c { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn mapped(table: [(u32, u32, u32, i64)], c: u32) -> u32 {
+    let r = table[last_at_or_before(table.len(), c, { i => table[i].0 })]
+    if c >= r.0 && c <= r.1 && (c - r.0) % r.2 == 0 { (c.to_i64() + r.3).to_u32() } else { c }
+}
+
+fn within(table: [(u32, u32)], c: u32) -> bool {
+    let r = table[last_at_or_before(table.len(), c, { i => table[i].0 })]
+    c >= r.0 && c <= r.1
+}

@@ -1,0 +1,31 @@
+namespace pyjson
+
+fn again(text: str, style: Style) -> str {
+    try { dumps(loads(text)?, style) } catch { e => e.text() }
+}
+
+test "pyjson reads and writes like Python" {
+    let text = r#" {"b":[1,2.50,1e16,-0,-0.0,null,true],"a":"é\ud83d\ude00\ud800","b2":{},"a":"z\u007f"} "#
+    assert again(text, Style {}) == r#"{"b": [1, 2.5, 1e+16, 0, -0.0, null, true], "a": "z\u007f", "b2": {}}"#
+    assert again(text, Style { sort_keys: true, comma: .Some(","), colon: ":" })
+        == r#"{"a":"z\u007f","b":[1,2.5,1e+16,0,-0.0,null,true],"b2":{}}"#
+    assert again("[{\"a\":[]},1]", Style { indent: .Some("  ") }) == "[\n  {\n    \"a\": []\n  },\n  1\n]"
+    assert again("[123456789012345678901234567890,NaN,-Infinity,1e999]", Style {})
+        == "[123456789012345678901234567890, NaN, -Infinity, Infinity]"
+}
+
+test "pyjson escapes and surrogates" {
+    assert again(r#""é😀\ud83d\ude00\udc00/\/""#, Style {}) == r#""\u00e9\ud83d\ude00\ud83d\ude00\udc00//""#
+    assert again(r#""é😀""#, Style { ensure_ascii: false }) == r#""é😀""#
+    assert has_surrogate(again(r#""\ud800""#, Style { ensure_ascii: false }))
+    assert again(r#"{"\ue000":1,"\ud800":2}"#, Style { sort_keys: true }) == r#"{"\ud800": 2, "\ue000": 1}"#
+}
+
+test "pyjson errors" {
+    assert again("", Style {}) == "Expecting value: line 1 column 1 (char 0)"
+    assert again("{\"é\":1,\n 2}", Style {}) == "Expecting property name enclosed in double quotes: line 2 column 2 (char 9)"
+    assert again("[1,]", Style {}) == "Illegal trailing comma before end of array: line 1 column 3 (char 2)"
+    assert again("01", Style {}) == "Extra data: line 1 column 2 (char 1)"
+    assert again(std.text.repeat("1", 4301), Style {}).starts_with("Exceeds the limit (4300 digits)")
+    assert again(std.text.repeat("[", 20000), Style {}).starts_with("more than 1000 nested")
+}

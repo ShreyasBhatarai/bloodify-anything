@@ -1,0 +1,11 @@
+namespace pycase
+
+test "pycase casefold" {
+    assert casefold("Straße ΟΔΟΣ ŒUVRE İ ǅ ﬃ") == "strasse οδοσ œuvre i\u{307} ǆ ffi"
+    assert casefold("Ꭰꭰ ᲀ K 中😀") == "ᎠᎠ в k 中😀"
+}
+
+test "pycase lower" {
+    assert lower("Straße ŒUVRE İ ǅ K") == "straße œuvre i\u{307} ǆ k"
+    assert lower("ΟΔΟΣ ΟΔΟΣ. ΣΑΣ Σ ΑΣ'Α ΑΣ' Α\u{301}Σ") == "οδος οδος. σας σ ασ'α ας' α\u{301}ς"
+}

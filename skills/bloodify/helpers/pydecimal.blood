@@ -1,0 +1,479 @@
+namespace pydecimal
+
+// Python's decimal.Decimal with the default context (28 digits, halves to even), and Python's text for floats.
+// Checked against Python 3.14 by tests/test_helpers.py.
+//
+// parse(s)?                     Decimal(s): spaces around it, `_` anywhere, digits of every script, NaN, Infinity.
+// d.text()                      str(d), and `e.text()` is str(error).
+// quantize(d, 2, .HalfUp)?      d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP). Decimal's default is .HalfEven.
+// add sub mul div cmp neg abs normalize from_float
+// format(d, ",.2f")             f"{d:,.2f}" for a Decimal. With "," it also does f"{n:,}" for a parsed whole number.
+// format_float(x, "8.1f")       f"{x:8.1f}" for a float, and format_float(x, "") is str(x).
+// round_float(x, 2)             round(x, 2) for a float.
+// Specs: [[fill]align][+, - or space][0][width][, or _][.places][e E f F g G %]. The two format functions trap
+// on any other spec, on padding with 0 together with , or _, and on 0 after an align sign. If the spec comes from
+// input, ask good_spec(spec) first.
+//
+// Different from Python:
+// - Arithmetic, cmp and quantize fail with .Special for NaN and Infinity. Python calculates with some of them.
+// - quantize looks only at the last place of its second argument, so it takes the number of places instead.
+// - Before 3.14, `_` in a format spec for a Decimal was an error. For floats, 3.9 and 3.13 gave the same answers.
+// - Not here: other contexts, ROUND_05UP, // % ** sqrt, hashing, and the format type "n" and options "z" and "#".
+
+/// Digits * 10^exp. `digits` has no leading zeros, and zero is "0". `special` is "", "Infinity", "NaN" or "sNaN".
+pub struct Dec { neg: bool = false, digits: str = "0", exp: i64 = 0, special: str = "" }
+
+pub enum DecimalError { ConversionSyntax, InvalidOperation, DivisionByZero, DivisionUndefined, Overflow, Special }
+
+@derive(Copy)
+pub enum Rounding { HalfEven, HalfUp, HalfDown, Up, Down, Ceiling, Floor }
+
+/// Python's str(error). ConversionSyntax and DivisionUndefined are raised as decimal.InvalidOperation.
+pub fn DecimalError.text(e: DecimalError) -> str {
+    let name = match e {
+        .ConversionSyntax => "ConversionSyntax",
+        .InvalidOperation => "InvalidOperation",
+        .DivisionByZero => "DivisionByZero",
+        .DivisionUndefined => "DivisionUndefined",
+        .Overflow => "Overflow",
+        .Special => return "NaN and Infinity are not supported here",
+    }
+    "[<class 'decimal.$name'>]"
+}
+
+const PRECISION: i64 = 28
+const MAX_EXP: i64 = 999999
+const MIN_EXP: i64 = -1000026
+
+// --- reading
+
+pub fn parse(s: str) -> Dec fails { DecimalError } {
+    let t = std.text.ascii_lower_str(plain_digits(strip(s)).replace("_", ""))
+    let neg = t.starts_with("-")
+    let i: u64 = if neg || t.starts_with("+") { 1 } else { 0 }
+    let name = t[i..t.len()]
+    if name == "inf" || name == "infinity" { return Dec { neg, special: "Infinity" } }
+    let nan: u64 = if name.starts_with("snan") { 4 } else if name.starts_with("nan") { 3 } else { 0 }
+    if nan > 0 {
+        let payload = no_leading_zeros(name[nan..name.len()])
+        if digits_end(payload, 0) != payload.len() { fail DecimalError.ConversionSyntax }
+        if payload == "0" { payload = "" }
+        return Dec { neg, digits: payload, special: if nan == 4 { "sNaN" } else { "NaN" } }
+    }
+    let end = digits_end(t, i)
+    let digits = t[i..end].clone()
+    let exp: i64 = 0
+    if end < t.len() && t.byte(end) == '.' {
+        let from = end + 1
+        end = digits_end(t, from)
+        digits.push(t[from..end])
+        exp = -(end - from).to_i64()
+    }
+    if digits.is_empty() { fail DecimalError.ConversionSyntax }
+    if end < t.len() {
+        if t.byte(end) != 'e' { fail DecimalError.ConversionSyntax }
+        let from = end + 1
+        let down = from < t.len() && t.byte(from) == '-'
+        if down || (from < t.len() && t.byte(from) == '+') { from += 1 }
+        if from == t.len() || digits_end(t, from) != t.len() { fail DecimalError.ConversionSyntax }
+        // Far outside the limits below, so the exact value no longer matters.
+        let e = std.num.parse_i64(t[from..t.len()]) ?? 3000000000000000000
+        if e > 3000000000000000000 { e = 3000000000000000000 }
+        exp += if down { -e } else { e }
+    }
+    let d = Dec { neg, digits: no_leading_zeros(digits), exp }
+    // The limits of Python's C decimal module on a 64-bit computer.
+    if adjusted(d) > 999999999999999999 || exp < -1999999999999999997 { fail DecimalError.InvalidOperation }
+    d
+}
+
+/// Decimal(x) for a float: every digit of its exact value.
+pub fn from_float(x: f64) -> Dec {
+    if x.is_nan() { return Dec { digits: "", special: "NaN" } }
+    let bits = x.to_bits()
+    let neg = bits >> 63 == 1
+    if x.is_infinite() { return Dec { neg, special: "Infinity" } }
+    let e = ((bits >> 52) & 0x7ff).to_i64()
+    let m = bits & 0xfffffffffffff
+    if e == 0 { e = 1 } else { m += 0x10000000000000 }
+    if m == 0 { return Dec { neg } }
+    e -= 1075
+    while e < 0 && m % 2 == 0 { m /= 2; e += 1 }
+    let base = std.bigint.BigInt.from_u64(if e < 0 { 5 } else { 2 })
+    let size = (if e < 0 { -e } else { e }).to_u32()
+    let digits = std.bigint.BigInt.from_u64(m).mul(base.pow(size)).to_str()
+    Dec { neg, digits, exp: if e < 0 { e } else { 0 } }
+}
+
+fn strip(s: str) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let i: u64 = 0
+    for c: u32 in s.chars() {
+        let size = std.text.from_scalar(c).len()
+        let space = (c >= 9 && c <= 13) || (c >= 0x1c && c <= 0x20) || c == 0x85 || c == 0xa0 || c == 0x1680
+            || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+        if !space {
+            if i < from { from = i }
+            to = i + size
+        }
+        i += size
+    }
+    if from >= to { "" } else { s[from..to].clone() }
+}
+
+/// Decimal digits of every script become 0 to 9. Other characters stay as they are.
+fn plain_digits(s: str) -> str {
+    if s.is_ascii() { return s.clone() }
+    let out = ""
+    for c: u32 in s.chars() {
+        let d = c
+        if c >= 0x80 { for z in ZEROS { if c >= z && c <= z + 9 { d = c - z + 48 } } }
+        out.push_scalar(d)
+    }
+    out
+}
+
+/// The zero of each run of ten decimal digits in Unicode 16.0.
+const ZEROS: [u32; 75] = [
+    0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0, 0xf20,
+    0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0,
+    0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x10d40, 0x11066, 0x110f0, 0x11136, 0x111d0,
+    0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x116d0, 0x116da, 0x11730, 0x118e0, 0x11950, 0x11bf0, 0x11c50,
+    0x11d50, 0x11da0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50, 0x16d70, 0x1ccf0, 0x1d7ce, 0x1d7d8, 0x1d7e2,
+    0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0,
+]
+
+// --- digits
+
+fn digits_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+fn no_leading_zeros(s: str) -> str {
+    let i: u64 = 0
+    while i + 1 < s.len() && s.byte(i) == '0' { i += 1 }
+    s[i..s.len()].clone()
+}
+
+fn no_ending_zeros(s: str) -> str {
+    let n = s.len()
+    while n > 1 && s.byte(n - 1) == '0' { n -= 1 }
+    s[0..n].clone()
+}
+
+fn zeros(n: i64) -> str { if n > 0 { std.text.repeat("0", n.to_u64()) } else { "" } }
+
+fn big(digits: str) -> std.bigint.BigInt { std.bigint.BigInt.parse(digits) ?? std.bigint.BigInt.zero() }
+
+fn size(d: Dec) -> i64 { d.digits.len().to_i64() }
+
+/// The power of ten of the first digit.
+fn adjusted(d: Dec) -> i64 { size(d) + d.exp - 1 }
+
+/// The same number with another exponent, rounded if that drops digits.
+fn rescale(d: Dec, exp: i64, mode: Rounding) -> Dec {
+    if d.digits == "0" { return Dec { exp, ..d.clone() } }
+    if d.exp >= exp { return Dec { digits: "${d.digits}${zeros(d.exp - exp)}", exp, ..d.clone() } }
+    let keep = size(d) - (exp - d.exp)
+    let k = if keep > 0 { keep.to_u64() } else { 0 }
+    let head = if k > 0 { d.digits[0..k].clone() } else { "0" }
+    let tail = no_ending_zeros(d.digits[k..d.digits.len()])
+    let half = if keep < 0 { Ordering.Less } else { tail.cmp("5") }
+    let up = tail != "0" && match mode {
+        .HalfEven => half is .Greater || (half is .Equal && head.byte(head.len() - 1) % 2 == 1),
+        .HalfUp => !(half is .Less),
+        .HalfDown => half is .Greater,
+        .Up => true,
+        .Down => false,
+        .Ceiling => !d.neg,
+        .Floor => d.neg,
+    }
+    if up { head = big(head).add(std.bigint.BigInt.one()).to_str() }
+    Dec { neg: d.neg, digits: head, exp }
+}
+
+fn round_digits(d: Dec, n: i64) -> Dec {
+    if size(d) <= n { return d.clone() }
+    let r = rescale(d, d.exp + size(d) - n, .HalfEven)
+    if size(r) > n { rescale(r, r.exp + 1, .Down) } else { r }
+}
+
+/// What the default context does to every result.
+fn finish(d: Dec) -> Dec fails { DecimalError } {
+    if d.digits == "0" {
+        let exp = if d.exp > MAX_EXP { MAX_EXP } else if d.exp < MIN_EXP { MIN_EXP } else { d.exp }
+        return Dec { exp, ..d.clone() }
+    }
+    let r = round_digits(d, PRECISION)
+    if r.exp < MIN_EXP { r = rescale(d, MIN_EXP, .HalfEven) }
+    if adjusted(r) > MAX_EXP { fail DecimalError.Overflow }
+    r
+}
+
+fn finite(a: Dec, b: Dec) fails { DecimalError } {
+    if !a.special.is_empty() || !b.special.is_empty() { fail DecimalError.Special }
+}
+
+// --- arithmetic
+
+pub fn quantize(d: Dec, places: i64, mode: Rounding) -> Dec fails { DecimalError } {
+    finite(d, d)?
+    let exp = -places
+    if exp > MAX_EXP || exp < MIN_EXP { fail DecimalError.InvalidOperation }
+    if d.digits != "0" && adjusted(d) - exp >= PRECISION { fail DecimalError.InvalidOperation }
+    let r = rescale(d, exp, mode)
+    if size(r) > PRECISION || adjusted(r) > MAX_EXP { fail DecimalError.InvalidOperation }
+    r
+}
+
+pub fn add(a: Dec, b: Dec) -> Dec fails { DecimalError } {
+    finite(a, b)?
+    if a.digits == "0" && b.digits == "0" {
+        return finish(Dec { neg: a.neg && b.neg, exp: if a.exp < b.exp { a.exp } else { b.exp } })?
+    }
+    if a.digits == "0" || (b.digits != "0" && adjusted(a) < adjusted(b)) { return add(b, a)? }
+    // Far below the 28 digits of the result, only the sign of b matters.
+    let low = adjusted(a) - PRECISION - 2
+    if a.exp < low { low = a.exp }
+    let small = if b.digits == "0" { Dec { exp: if b.exp < low { low } else { b.exp } } }
+        else if adjusted(b) < low { Dec { neg: b.neg, digits: "1", exp: low - 1 } } else { b.clone() }
+    let exp = if a.exp < small.exp { a.exp } else { small.exp }
+    let sum = signed(a, exp).add(signed(small, exp))
+    finish(Dec { neg: sum.is_neg(), digits: sum.abs().to_str(), exp })?
+}
+
+fn signed(d: Dec, exp: i64) -> std.bigint.BigInt {
+    if d.digits == "0" { return std.bigint.BigInt.zero() }
+    let n = big(rescale(d, exp, .Down).digits)
+    if d.neg { n.neg() } else { n }
+}
+
+pub fn sub(a: Dec, b: Dec) -> Dec fails { DecimalError } { add(a, Dec { neg: !b.neg, ..b.clone() })? }
+
+pub fn mul(a: Dec, b: Dec) -> Dec fails { DecimalError } {
+    finite(a, b)?
+    finish(Dec { neg: a.neg != b.neg, digits: big(a.digits).mul(big(b.digits)).to_str(), exp: a.exp + b.exp })?
+}
+
+pub fn div(a: Dec, b: Dec) -> Dec fails { DecimalError } {
+    finite(a, b)?
+    if b.digits == "0" {
+        if a.digits == "0" { fail DecimalError.DivisionUndefined }
+        fail DecimalError.DivisionByZero
+    }
+    let neg = a.neg != b.neg
+    let ideal = a.exp - b.exp
+    if a.digits == "0" { return finish(Dec { neg, exp: ideal })? }
+    let shift = size(b) - size(a) + PRECISION + 1
+    let (q, r) = big("${a.digits}${zeros(shift)}").div_rem(big("${b.digits}${zeros(-shift)}"))
+        ?? (std.bigint.BigInt.zero(), std.bigint.BigInt.zero())
+    let digits = q.to_str()
+    let exp = ideal - shift
+    if !r.is_zero() {
+        // Not exact: keep the last digit from looking like an exact half or whole.
+        if digits.ends_with("0") || digits.ends_with("5") { digits = q.add(std.bigint.BigInt.one()).to_str() }
+    } else {
+        while exp < ideal && digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone(); exp += 1 }
+    }
+    finish(Dec { neg, digits, exp })?
+}
+
+/// By value: 1.0 and 1.00 are equal, and so are 0 and -0.
+pub fn cmp(a: Dec, b: Dec) -> Ordering fails { DecimalError } {
+    finite(a, b)?
+    let (x, y) = (side(a), side(b))
+    if x != y || x == 0 { return x.cmp(y) }
+    let (m, n) = if a.neg { (b.clone(), a.clone()) } else { (a.clone(), b.clone()) }
+    if adjusted(m) != adjusted(n) { return adjusted(m).cmp(adjusted(n)) }
+    no_ending_zeros(m.digits).cmp(no_ending_zeros(n.digits))
+}
+
+fn side(d: Dec) -> i64 { if d.digits == "0" { 0 } else if d.neg { -1 } else { 1 } }
+
+/// Python's -d. It rounds to 28 digits, and -0 becomes 0.
+pub fn neg(d: Dec) -> Dec fails { DecimalError } {
+    finite(d, d)?
+    finish(Dec { neg: !d.neg && d.digits != "0", ..d.clone() })?
+}
+
+pub fn abs(d: Dec) -> Dec fails { DecimalError } {
+    finite(d, d)?
+    finish(Dec { neg: false, ..d.clone() })?
+}
+
+/// d.normalize(): no zeros at the end, so 100 becomes 1E+2.
+pub fn normalize(d: Dec) -> Dec fails { DecimalError } {
+    finite(d, d)?
+    let r = finish(d)?
+    if r.digits == "0" { return Dec { neg: r.neg } }
+    let digits = no_ending_zeros(r.digits)
+    Dec { neg: r.neg, exp: r.exp + size(r) - digits.len().to_i64(), digits }
+}
+
+// --- text
+
+pub fn Dec.text(d: Dec) -> str { "${if d.neg { "-" } else { "" }}${plain_or_e(d, "E")}" }
+
+/// str(d) without its sign.
+fn plain_or_e(d: Dec, e: str) -> str {
+    if !d.special.is_empty() { return "${d.special}${if d.special == "Infinity" { "" } else { d.digits.clone() }}" }
+    if d.exp <= 0 && adjusted(d) >= -6 { fixed(d) } else { scientific(d, e, 1) }
+}
+
+/// All digits, without an exponent.
+fn fixed(d: Dec) -> str {
+    if d.exp >= 0 { return if d.digits == "0" { "0" } else { "${d.digits}${zeros(d.exp)}" } }
+    let t = "${zeros(1 - d.exp - size(d))}${d.digits}"
+    let point = t.len() - (-d.exp).to_u64()
+    "${t[0..point]}.${t[point..t.len()]}"
+}
+
+/// One digit, the others after a point, and an exponent of at least `least` digits.
+fn scientific(d: Dec, e: str, least: i64) -> str {
+    let a = adjusted(d)
+    let power = if a < 0 { "${-a}" } else { "$a" }
+    let rest = if size(d) > 1 { ".${d.digits[1..d.digits.len()]}" } else { "" }
+    "${d.digits[0..1]}$rest$e${if a < 0 { "-" } else { "+" }}${zeros(least - power.len().to_i64())}$power"
+}
+
+/// `places` digits after the first one.
+fn with_places(d: Dec, places: i64) -> Dec {
+    let r = round_digits(d, places + 1)
+    let more = places + 1 - size(r)
+    // Python leaves the exponent of a Decimal zero as it is, and so shows 0.00e+2 for "0" with .2e.
+    Dec { digits: "${r.digits}${zeros(more)}", exp: if d.digits == "0" { d.exp } else { r.exp - more }, ..d.clone() }
+}
+
+struct Spec {
+    fill: u32 = 32
+    align: u32 = 62
+    sign: u32 = 45
+    width: u64 = 0
+    group: str = ""
+    places: i64 = -1
+    kind: u32 = 0
+}
+
+pub fn good_spec(spec: str) -> bool { read_spec(spec) is .Some(_) }
+
+fn is_align(c: u32) -> bool { c == '<' || c == '>' || c == '=' || c == '^' }
+
+fn read_spec(spec: str) -> Option<Spec> {
+    let cs = [c for c: u32 in spec.chars()]
+    cs.push(0)
+    let s = Spec {}
+    let i: u64 = 0
+    if cs.len() > 2 && is_align(cs[1]) {
+        s.fill = cs[0]
+        s.align = cs[1]
+        i = 2
+    } else if is_align(cs[0]) {
+        s.align = cs[0]
+        i = 1
+    }
+    let aligned = i > 0
+    if cs[i] == '+' || cs[i] == '-' || cs[i] == ' ' { s.sign = cs[i]; i += 1 }
+    let zero = cs[i] == '0'
+    if zero { s.fill = '0'; s.align = '=' }
+    while cs[i] >= '0' && cs[i] <= '9' && s.width < 100000000 {
+        s.width = s.width * 10 + (cs[i] - 48).to_u64()
+        i += 1
+    }
+    if cs[i] == ',' || cs[i] == '_' { s.group = std.text.from_scalar(cs[i]); i += 1 }
+    if zero && aligned { return .None }
+    if s.fill == '0' && s.align == '=' && !s.group.is_empty() { return .None }
+    if cs[i] == '.' {
+        i += 1
+        if cs[i] < '0' || cs[i] > '9' { return .None }
+        s.places = 0
+        while cs[i] >= '0' && cs[i] <= '9' && s.places < 100000000 {
+            s.places = s.places * 10 + (cs[i] - 48).to_i64()
+            i += 1
+        }
+    }
+    if i + 1 < cs.len() && "eEfFgG%".contains(std.text.from_scalar(cs[i])) { s.kind = cs[i]; i += 1 }
+    if i + 1 == cs.len() { .Some(s) } else { .None }
+}
+
+/// format(d, spec) for a Decimal.
+pub fn format(d: Dec, spec: str) -> str {
+    assert good_spec(spec)
+    let s = read_spec(spec) ?? Spec {}
+    if !d.special.is_empty() {
+        // Python does not put zeros before a word.
+        if s.fill == '0' && s.align == '=' && !spec.starts_with("0=") { s.fill = ' '; s.align = '>' }
+        return finish_text(s, d.neg, plain_or_e(d, "E"))
+    }
+    let e = if s.kind == 'e' || s.kind == 'g' { "e" } else { "E" }
+    let body = if s.kind == '%' || s.kind == 'f' || s.kind == 'F' {
+        let v = if s.kind == '%' { Dec { exp: d.exp + 2, ..d.clone() } } else { d.clone() }
+        fixed(if s.places >= 0 { rescale(v, -s.places, .HalfEven) } else { v })
+    } else if s.kind == 'e' || s.kind == 'E' {
+        scientific(if s.places >= 0 { with_places(d, s.places) } else { d.clone() }, e, 1)
+    } else {
+        plain_or_e(if s.places >= 0 { round_digits(d, if s.places == 0 { 1 } else { s.places }) } else { d.clone() }, e)
+    }
+    finish_text(s, d.neg, body)
+}
+
+/// format(x, spec) for a float.
+pub fn format_float(x: f64, spec: str) -> str {
+    assert good_spec(spec)
+    let s = read_spec(spec) ?? Spec {}
+    let d = from_float(if s.kind == '%' { x * 100.0 } else { x })
+    let places = if s.places >= 0 { s.places } else { 6 }
+    let body = if !d.special.is_empty() {
+        if d.special == "NaN" { "nan" } else { "inf" }
+    } else if s.kind == '%' || s.kind == 'f' || s.kind == 'F' {
+        fixed(rescale(d, -places, .HalfEven))
+    } else if s.kind == 'e' || s.kind == 'E' {
+        let zero = Dec { digits: zeros(places + 1), exp: -places }
+        scientific(if d.digits == "0" { zero } else { with_places(d, places) }, "e", 2)
+    } else if s.kind == 0 && s.places < 0 {
+        // Blood finds the same shortest digits as Python.
+        general(parse("$x") ?? Dec {}, 16, true)
+    } else {
+        let n = if places == 0 { 1 } else { places }
+        general(round_digits(d, n), if s.kind == 0 { n - 1 } else { n }, s.kind == 0)
+    }
+    if s.kind == 'E' || s.kind == 'F' || s.kind == 'G' { body = std.text.ascii_upper_str(body) }
+    finish_text(s, d.neg, body)
+}
+
+/// A float without zeros at the end, and with an exponent if there are more than `limit` digits before the point.
+fn general(d: Dec, limit: i64, dot: bool) -> str {
+    let digits = no_ending_zeros(d.digits)
+    let t = Dec { exp: if digits == "0" { 0 } else { d.exp + size(d) - digits.len().to_i64() }, digits }
+    if adjusted(t) >= limit || adjusted(t) < -4 { return scientific(t, "e", 2) }
+    "${fixed(t)}${if dot && t.exp >= 0 { ".0" } else { "" }}"
+}
+
+/// Adds the percent sign, separators, the sign and the padding.
+fn finish_text(s: Spec, neg: bool, body: str) -> str {
+    let whole = digits_end(body, 0)
+    let out = if neg { "-" } else if s.sign == '-' { "" } else { std.text.from_scalar(s.sign) }
+    let sign = out.len()
+    for i in 0..whole {
+        if i > 0 && (whole - i) % 3 == 0 { out.push(s.group) }
+        out.push_scalar(body.byte(i).to_u32())
+    }
+    out.push(body[whole..body.len()])
+    if s.kind == '%' { out.push("%") }
+    if out.len() >= s.width { return out }
+    let n = s.width - out.len()
+    let left = if s.align == '<' { 0 } else if s.align == '^' { n / 2 } else { n }
+    let fill = std.text.from_scalar(s.fill)
+    let at = if s.align == '=' { sign } else { 0 }
+    "${out[0..at]}${std.text.repeat(fill, left)}${out[at..out.len()]}${std.text.repeat(fill, n - left)}"
+}
+
+/// round(x, places) for a float: 2.675 gives 2.67, because the float is a little below it.
+pub fn round_float(x: f64, places: u64) -> f64 {
+    let d = from_float(x)
+    if !d.special.is_empty() { return x }
+    let r = Dec.text(rescale(d, -places.to_i64(), .HalfEven))
+    std.num.parse_f64(r) ?? x
+}

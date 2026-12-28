@@ -1,0 +1,160 @@
+namespace pycsv
+
+// CSV as Python's csv.reader and csv.writer read and write it, with the default dialect ("excel") and the
+// delimiter, quoting and lineterminator options. Checked against Python 3.14 by tests/test_helpers.py.
+//
+// read(text, .File, ',', true)        the rows, and Python's error text if the reader stops early.
+// row(cells, Style {})?               one line as writer.writerow writes it: ends in \r\n, quotes where needed.
+// mixed_row(cells, style)?            the same for cells that are not all text, which matters for .NonNumeric.
+//
+// Different from Python:
+// - read gives all rows at once. Python gives them one by one, so an app may print some before the error.
+// - read has no QUOTE_NONNUMERIC, which turns fields into floats. Its last argument is false for QUOTE_NONE.
+// - Text must be valid UTF-8, and a delimiter must not be a quote or a line break.
+// - Not here: quotechar, escapechar, doublequote, skipinitialspace, strict, QUOTE_STRINGS, QUOTE_NOTNULL, line_num,
+//   DictReader, DictWriter, Sniffer. csv.reader(text.splitlines()) also splits elsewhere: see traps.md.
+// Older Pythons: 3.13 gave the same answers. 3.9 stops at a NUL character with "line contains NUL", puts quotes
+// around a cell with NUL, leaves a \r or \n that is not in the line end without quotes, and ends the line break
+// error with "in universal-newline mode?".
+
+/// How the original opened what it reads. It decides what a \r outside quotes does.
+@derive(Copy)
+pub enum Source {
+    /// open(path, newline=""): \n, \r\n and a lone \r end a line, and stay as they are inside quotes.
+    File
+    /// open(path): \r\n and a lone \r become \n everywhere.
+    Text
+    /// sys.stdin on macOS and Linux: only \n ends a line. A \r in the middle of a line is an error.
+    Stdin
+}
+
+/// `error` is Python's str(csv.Error) if the reader stopped after these rows.
+pub struct Table { rows: Vec<Vec<str>>, error: Option<str> }
+
+@derive(Copy)
+pub enum Quoting { Minimal, All, NonNumeric, None }
+
+pub struct Style { delimiter: u32 = 44, quoting: Quoting = .Minimal, line_end: str = "\r\n" }
+
+/// A number is the text that Python's str() gives for it. None is an empty Text.
+pub enum Cell { Text(str), Number(str) }
+
+// --- reading
+
+@derive(Copy)
+enum State { StartRow, StartField, Plain, Quoted, QuoteInQuoted, LineBreak }
+
+struct Reader { delimiter: u32, quotes: bool, state: State, field: str, size: u64, row: Vec<str>, rows: Vec<Vec<str>> }
+
+pub fn read(text: str, source: Source, delimiter: u32, quotes: bool) -> Table {
+    if source is .Text { return read(text.replace("\r\n", "\n").replace("\r", "\n"), .Stdin, delimiter, quotes) }
+    let r = Reader { delimiter, quotes, state: .StartRow, field: "", size: 0, row: [], rows: [] }
+    let after_cr = false
+    let open = false
+    for c: u32 in text.chars() {
+        // The line that a \r ended goes on with a \n straight after it.
+        if after_cr && c != 10 { end_line(mut r) }
+        after_cr = source is .File && c == 13
+        open = c != 10
+        if !take(mut r, c) {
+            let why = if r.state is .LineBreak {
+                "new-line character seen in unquoted field - do you need to open the file with newline=''?"
+            } else { "field larger than field limit (131072)" }
+            return Table { rows: r.rows.clone(), error: .Some(why) }
+        }
+        if c == 10 { end_line(mut r) }
+    }
+    if open { end_line(mut r) }
+    // A quote that is still open at the end of the input closes there.
+    if r.state is .Quoted { end_field(mut r); end_row(mut r) }
+    Table { rows: r.rows.clone(), error: .None }
+}
+
+fn end_field(mut r: Reader) {
+    r.row.push(r.field.clone())
+    r.field = ""
+    r.size = 0
+}
+
+fn end_row(mut r: Reader) {
+    r.rows.push(r.row.clone())
+    r.row = []
+    r.state = .StartRow
+}
+
+fn end_line(mut r: Reader) {
+    if r.state is .Quoted { return }
+    if !(r.state is .StartRow | .LineBreak) { end_field(mut r) }
+    end_row(mut r)
+}
+
+/// False when the field gets too long: Python's csv.field_size_limit().
+fn add(mut r: Reader, c: u32) -> bool {
+    if r.size == 131072 { return false }
+    r.field.push_scalar(c)
+    r.size += 1
+    true
+}
+
+/// False when Python's reader raises csv.Error.
+fn take(mut r: Reader, c: u32) -> bool {
+    if r.state is .Quoted {
+        if c == '"' { r.state = .QuoteInQuoted; return true }
+        return add(mut r, c)
+    }
+    if c == 10 || c == 13 {
+        if !(r.state is .StartRow | .LineBreak) { end_field(mut r) }
+        r.state = .LineBreak
+        return true
+    }
+    if r.state is .LineBreak { return false }
+    if c == r.delimiter {
+        end_field(mut r)
+        r.state = .StartField
+        return true
+    }
+    if c == '"' && r.quotes {
+        if r.state is .StartRow | .StartField { r.state = .Quoted; return true }
+        if r.state is .QuoteInQuoted { r.state = .Quoted; return add(mut r, c) }
+    }
+    r.state = .Plain
+    add(mut r, c)
+}
+
+// --- writing
+
+/// Python's csv.Error. Only .None as quoting can give one.
+pub struct CannotWrite { why: str }
+
+pub fn row(cells: Vec<str>, style: Style) -> str fails { CannotWrite } {
+    mixed_row([Cell.Text(c.clone()) for c in cells], style)?
+}
+
+pub fn mixed_row(cells: Vec<Cell>, style: Style) -> str fails { CannotWrite } {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0 { out.push_scalar(style.delimiter) }
+        let (text, number) = match cells[i] {
+            .Text(t) => (t.clone(), false),
+            .Number(t) => (t.clone(), true),
+        }
+        let special = false
+        for c: u32 in text.chars() {
+            if c == style.delimiter || c == '"' || c == 10 || c == 13 { special = true }
+        }
+        for c: u32 in style.line_end.chars() { if text.contains(std.text.from_scalar(c)) { special = true } }
+        // Without quotes, a line with one empty cell would look like an empty row.
+        let alone = cells.len() == 1 && text.is_empty()
+        if style.quoting is .None {
+            if special { fail CannotWrite { why: "need to escape, but no escapechar set" } }
+            if alone { fail CannotWrite { why: "single empty field record must be quoted" } }
+        }
+        if special || alone || style.quoting is .All || (style.quoting is .NonNumeric && !number) {
+            out.push("\"${text.replace("\"", "\"\"")}\"")
+        } else {
+            out.push(text)
+        }
+    }
+    out.push(style.line_end)
+    out
+}

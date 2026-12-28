@@ -415,6 +415,7 @@ When an error is unclear, fix the first one and run `check` again: later ones ar
 
 The standard library covers most command-line apps, and it is built in. Blood's own packages (`csv`,
 `regex`, `decimal`, `toml`, `yaml` and more, listed by `bloodify blood -- guide packages`) are downloaded
-by `bloodify blood -- pkg add NAME`. Bloodify's Docker mode has no network, so there that step fails:
+by `bloodify blood -- pkg add NAME`, which adds it to `package.blood` and `package.lock`. In Docker only `pkg add`,
+`fetch`, `lock` and `update` have a network. On another computer, run `pkg fetch` before `check`. Without a network,
 copy a helper (see SKILL.md) or write the small part you need. A package also has its own rules for odd input,
 which may not be the original's; check it on real cases like any other code.

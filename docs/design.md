@@ -83,4 +83,10 @@ run is not counted.
 Varied inputs change only stdin, file contents and arguments that are neither paths nor flags. Never invent absolute paths.
 Strings from the source that look like a path, a file name or a flag are not used. The others go into stdin and
 files only, never into arguments: there, one could be a command that nobody chose to run.
-Containers run with `--network none`, a memory cap, and the project mounted; downloads are checked against pinned SHA-256.
+Containers run with `--network none` (but see below), a memory cap, and the project mounted; downloads are checked against pinned SHA-256.
+
+`bloodify blood -- pkg add`, `fetch`, `lock` and `update` are the exception: Blood 0.0.25 downloads packages with
+`git` over HTTPS, so for these four the container has a network. Its other mounts are the same as for any compiler
+command. Packages are kept in `packages/` in Bloodify's cache folder. Only these four can write there; the other
+compiler commands see it read-only, and the container that runs the port does not see it at all. In native mode
+Blood uses the computer's own network, `git` and package cache.

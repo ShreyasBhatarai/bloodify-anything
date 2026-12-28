@@ -64,7 +64,7 @@ Open Claude Code in the app's folder and type:
 
 > Convert this project to Blood.
 
-The agent does the rest. The first time, it downloads Blood and may build a Docker image of about 750 MB, which
+The agent does the rest. The first time, it downloads Blood and may build a Docker image of about 900 MB, which
 can take 15 minutes on a slow connection.
 
 ### 4. Read the result
@@ -160,7 +160,7 @@ The agent runs these for you. You can also run them yourself from a clone, as `b
 - **Passing is evidence, not proof.** Inputs that nobody tried can still differ. A longer check can find more.
 - **Some output cannot be checked.** If the original answers differently on each run, because of time or
   randomness, those cases are reported and never counted.
-- **In Docker, the port is a Linux program,** and Blood packages cannot be downloaded yet.
+- **In Docker, the port is a Linux program.**
 - **Tested on** Linux x86-64, Apple Silicon, and an Intel Mac with Docker. Linux on ARM has not been tried.
 
 ## Problems
@@ -171,6 +171,7 @@ The agent runs these for you. You can also run them yourself from a clone, as `b
 | `no such file` in a recorded case | Add the file with `--file`: each case runs in an empty folder |
 | `python3 -m package` is refused | Give the path of a script instead, such as `python3 app.py` |
 | A case is `unstable` | The original's answer changes between runs. Give it a fixed date or seed |
+| `Downloading packages needs a newer container image` | Run `bloodify setup` again |
 | `no Blood workspace or package found` | Run `bloodify blood` inside the folder that holds `package.blood` |
 
 Something else? [Open an issue](https://github.com/ShreyasBhatarai/bloodify-anything/issues/new/choose).

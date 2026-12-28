@@ -28,6 +28,7 @@ SHA256 = {
 }
 URL = "https://github.com/anomalyco/blood/releases/download/v{0}/{1}"
 HERE = os.path.dirname(os.path.abspath(__file__))
+DOWNLOADS = ("add", "fetch", "lock", "update")  # the `blood pkg` commands that get a network in Docker
 MEMORY = "1500m"
 DOCKER_WAIT = 15  # seconds before a silent Docker counts as not answering
 
@@ -218,8 +219,8 @@ def _mount(source, target, writable=False):
     return ["--mount", ",".join('"%s"' % field.replace('"', '""') for field in fields)]
 
 
-def _run_args(state, *options):
-    argv = ["run", "--rm", "-i", "--init", "--network", "none", "--memory", MEMORY,
+def _run_args(state, *options, network="none"):
+    argv = ["run", "--rm", "-i", "--init", "--network", network, "--memory", MEMORY,
             "--platform", "linux/" + state["arch"], "-e", "HOME=/tmp",
             "-e", "PATH=/opt/blood:/usr/local/bin:/usr/bin:/bin"]
     argv += _mount(state["blood"], "/opt/blood")
@@ -308,7 +309,7 @@ def setup():
         arch = _container_arch()
         folder = _install({"amd64": "linux-x86_64", "arm64": "linux-arm64"}[arch])
         state = {"mode": "docker", "blood": folder, "arch": arch, "image": _build_image(arch),
-                 "user": _container_user(), "loader": None}
+                 "user": _container_user(), "loader": None, "git": True}
         done = []
         version = _check_version(_in_container(state, "blood", "--version"), "in Docker")
         if not version:
@@ -358,10 +359,16 @@ def blood(args, cwd):
     cwd = os.path.realpath(cwd)
     if state["mode"] == "native":
         return subprocess.call([os.path.join(state["blood"], "blood")] + list(args), cwd=cwd)
+    downloads = len(args) > 1 and args[0] == "pkg" and args[1] in DOWNLOADS
+    if downloads and not state.get("git"):
+        raise ToolchainError("Downloading packages needs a newer container image. Run `bloodify setup`.")
+    packages = os.path.join(_cache(), "packages")
+    os.makedirs(packages, exist_ok=True)
     options = _mount(_project(cwd), _project(cwd), writable=True) + ["-w", cwd]
+    options += _mount(packages, "/packages", writable=downloads) + ["-e", "BLOOD_PKG_CACHE=/packages"]
     if sys.stdin.isatty() and sys.stdout.isatty():
         options.append("-t")
-    return subprocess.call(["docker"] + _run_args(state, *options) + ["blood"] + list(args))
+    return subprocess.call(["docker"] + _run_args(state, *options, network="bridge" if downloads else "none") + ["blood"] + list(args))
 
 
 def worker_argv(port_path):

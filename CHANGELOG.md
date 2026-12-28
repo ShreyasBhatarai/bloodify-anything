@@ -5,6 +5,8 @@
 - Benchmark: a 1,300-line app converted with Bloodify Anything and with blood-anything, with all tests and both ports.
 - `check` also tries strings and numbers from the original's source, and the numbers next to those.
 - The report gives the time per run and the size of the original and the port.
+- In Docker, `bloodify blood -- pkg add`, `fetch`, `lock` and `update` can download packages. This needs a new
+  image: run `bloodify setup` once. All other commands, the original and the port run as before.
 - Ready-made Blood for JSON, letter case, decimals, float formats and CSV as Python 3.14 has them.
 - Fixed: `check` crashed when only one side created an empty file, and when every recorded input was empty.
 - Corrected the list of traps on case folding and CSV, and added one on `sum()` of floats.

@@ -114,6 +114,33 @@ def test_silent_docker(cache):
         os.environ["PATH"], toolchain.DOCKER_WAIT = path, wait
 
 
+def test_network(cache):
+    """Only the four package commands that may download get a network, and only they may write the cache."""
+    state = {"mode": "docker", "blood": cache, "arch": "amd64", "image": "i", "user": None, "loader": None}
+    ran, real = [], (toolchain._ready, toolchain.subprocess.call)
+    toolchain._ready, toolchain.subprocess.call = lambda: state, lambda argv, **_: ran.append(argv) or 0
+
+    def network(argv):
+        assert argv.count("--network") == 1, argv
+        return argv[argv.index("--network") + 1]
+
+    def cache_mount(argv):
+        return next(a for a in argv if "target=/packages" in a)
+    try:
+        raises(ERROR, "bloodify setup", toolchain.blood, ["pkg", "add", "csv"], cache)  # an image without git
+        state["git"] = True
+        for verb in ("add", "fetch", "lock", "update"):
+            toolchain.blood(["pkg", verb, "x"], cache)
+            assert network(ran[-1]) == "bridge" and "readonly" not in cache_mount(ran[-1]), ran[-1]
+        for args in (["build"], ["check"], ["test"], ["run", "pkg", "add"], ["pkg"], ["pkg", "why", "add"], ["add"], []):
+            toolchain.blood(args, cache)
+            assert network(ran[-1]) == "none" and "readonly" in cache_mount(ran[-1]), ran[-1]
+        argv, _ = toolchain.worker_argv(os.path.join(cache, "port"))
+        assert network(argv) == "none" and not any("/packages" in a for a in argv), argv
+    finally:
+        toolchain._ready, toolchain.subprocess.call = real
+
+
 def make_loader(checks=2, jump=b"\x0f\x85", name="jne"):
     """A tiny ELF file with two error blocks, each behind one jump, and its disassembly."""
     text, strings, base = 0x100, 0x200, 0x1000  # addresses are file offsets + base

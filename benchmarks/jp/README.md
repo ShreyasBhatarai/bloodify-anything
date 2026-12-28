@@ -57,7 +57,7 @@ numbers that include NaN can give another order, and the width of the help text 
 
 ## Run it yourself
 
-You need Linux on x86-64, Python 3.13, Blood 0.0.25 and a C compiler with the static C library.
+You need Linux on x86-64, Python 3.13, Blood 0.0.25, clang and the static C library (`libc6-dev` on Debian).
 
 ```sh
 cd benchmarks/jp

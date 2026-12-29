@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `bloodify mcp`: the commands as tools for agents that use the Model Context Protocol. Only in the Blood version. Not
+  tested with Codex or Cursor yet.
+- Fixed: stopping while Docker was still creating a container left that container behind (Blood version).
+- Fixed: the Blood version refused a value with a space after `=`, as in `"--original=python3 app.py"`.
+
 ## 0.2.0 (2026-12-29)
 
 - `bloodify` itself written in Blood, in `port/`, with ready-made programs for Linux and macOS and an install script.

@@ -104,6 +104,8 @@ jobs:
         if: always() && env.BLOODIFY
       - run: python3 port/check/toolchain.py "$BLOODIFY" "$DRIVE"
         if: always() && env.BLOODIFY
+      - run: python3 port/check/mcp.py "$BLOODIFY" --blood
+        if: always() && env.BLOODIFY
       - run: python3 port/check/mixed.py "$BLOODIFY"
         if: always() && env.BLOODIFY
       - run: python3 port/check/stop.py "$BLOODIFY"

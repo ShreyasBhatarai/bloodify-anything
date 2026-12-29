@@ -3,7 +3,7 @@
 Bloodify Anything helps an AI agent convert an existing command-line app, in any language, to 100% Blood
 (github.com/anomalyco/blood). The agent writes the Blood. Bloodify sets up Blood, records what the
 original does, compares the port with it on recorded and varied inputs, and reports what was compared.
-Version 1 covers command-line apps. No MCP, no web servers, no code generation.
+Version 1 covers command-line apps. No web servers, no code generation.
 
 Python 3.9+ standard library only. Every file under 500 lines.
 

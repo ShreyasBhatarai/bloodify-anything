@@ -11,6 +11,13 @@ test "reads options as argparse does" {
     assert read(["record", "--case", "a", "--case", "b"])?.values("--case").len() == 2
 }
 
+test "a word with a space is an option only if it begins with one" {
+    let p = read(["record", "--original=python3 app.py", "--case", "--other=a b", "--fi=x y"])?
+    assert p.value("--original") == .Some(bloodify.text.of("python3 app.py"))
+    assert p.value("--case") == .Some(bloodify.text.of("--other=a b")) && p.value("--file") == .Some(bloodify.text.of("x y"))
+    assert refused(["record", "--case", "--stdin=a b"]) == 2 && refused(["record", "--other=a b"]) == 2
+}
+
 test "refuses what argparse refuses" {
     assert refused([]) == 2 && refused(["nothing"]) == 2 && refused(["check", "--se", "1"]) == 2
     assert refused(["check", "--seconds", "abc"]) == 2 && refused(["check", "--port"]) == 2 && refused(["report", "x"]) == 2

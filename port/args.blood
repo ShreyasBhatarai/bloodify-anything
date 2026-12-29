@@ -88,8 +88,10 @@ fn is_negative_number(a: [u32]) -> bool {
     a.len() > 1 && dots < 2 && a[a.len() - 1] != '.'
 }
 
-fn looks_like_option(a: [u32]) -> bool {
-    a.len() > 1 && a[0] == '-' && !is_negative_number(a) && !bloodify.text.has(a, ' ')
+/// A word with a space is a value, unless it begins with an option of the command, as in "--case=a b".
+fn looks_like_option(c: Command, a: Vec<u32>) -> bool {
+    if a.len() < 2 || a[0] != '-' || is_negative_number(a) { return false }
+    !bloodify.text.has(a, ' ') || !(match_flag(c, bloodify.text.show(a.slice(0, a.index_of('=') ?? a.len()))) is .None)
 }
 
 enum Match { None, Help, One { flag: u64 }, Many { names: str } }
@@ -139,7 +141,8 @@ fn checked(c: Command, f: Flag, value: Vec<u32>) fails { Stop } {
 
 pub fn parse(argv: Vec<Vec<u32>>) -> Parsed fails { Stop } {
     let at: u64 = 0
-    while at < argv.len() && looks_like_option(argv[at]) {
+    let before = Command { name: "", help: "", flags: [] }
+    while at < argv.len() && looks_like_option(before, argv[at]) {
         let a = bloodify.text.show(argv[at])
         if a.starts_with("--help=") { fail general("argument -h/--help: ignored explicit argument ${bloodify.text.repr(argv[at].slice(7, argv[at].len()))}") }
         if a.starts_with("-h") || (a.len() > 2 && "--help".starts_with(a)) { fail Stop { code: 0, text: general_help() } }
@@ -159,7 +162,7 @@ pub fn parse(argv: Vec<Vec<u32>>) -> Parsed fails { Stop } {
     while at < argv.len() {
         let a = argv[at].clone()
         at += 1
-        if plain || !looks_like_option(a) || (c.name == "blood" && a == bloodify.text.of("--")) {
+        if plain || !looks_like_option(c, a) || (c.name == "blood" && a == bloodify.text.of("--")) {
             if c.name == "blood" { out.rest = argv.slice(at - 1, argv.len()); break }
             unknown.push(bloodify.text.show(a))
             continue
@@ -171,7 +174,7 @@ pub fn parse(argv: Vec<Vec<u32>>) -> Parsed fails { Stop } {
             .None => { unknown.push(bloodify.text.show(a)); continue },
             .Many { names } => fail wrong(c, "ambiguous option: $shown could match $names"),
             .Help => {
-                if equals < a.len() && shown.starts_with("--") {
+                if equals < a.len() && (shown.starts_with("--") || shown == "-h") {
                     fail wrong(c, "argument -h/--help: ignored explicit argument ${bloodify.text.repr(a.slice(equals + 1, a.len()))}")
                 }
                 fail Stop { code: 0, text: help(c) }
@@ -179,7 +182,7 @@ pub fn parse(argv: Vec<Vec<u32>>) -> Parsed fails { Stop } {
             .One { flag } => c.flags[flag],
         }
         let value: Vec<u32> = if equals < a.len() { a.slice(equals + 1, a.len()) } else {
-            if at == argv.len() || looks_like_option(argv[at]) { fail wrong(c, "argument ${flag.name}: expected one argument") }
+            if at == argv.len() || looks_like_option(c, argv[at]) { fail wrong(c, "argument ${flag.name}: expected one argument") }
             at += 1
             argv[at - 1].clone()
         }

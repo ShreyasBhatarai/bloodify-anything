@@ -7,6 +7,7 @@ import base64
 import contextlib
 import json
 import os
+import platform
 import shlex
 import subprocess
 import sys
@@ -22,6 +23,7 @@ else:
     COMMAND, WORKER = [sys.executable, os.path.join(ROOT, "bin", "bloodify")], [sys.executable, os.path.join(ROOT, "bloodify", "worker.py")]
 WORKER = shlex.split(os.environ["BLOODIFY_WORKER"]) if "BLOODIFY_WORKER" in os.environ else WORKER
 
+ARCH = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"  # for the stand-in for Docker
 ORIGINAL = '''import sys
 from decimal import Decimal, InvalidOperation
 total = Decimal(0)
@@ -190,8 +192,8 @@ def test_unstable():
 def fake_docker(worker):
     """A ready Docker whose container runs `worker` for a compiled port. Returns the environment for it."""
     here = os.getcwd()
-    put("bin/docker", "#!/bin/sh\ncase \"$1\" in version) echo amd64;; run) %s;; *) echo sha256:0;; esac\n" % worker, 0o755)
-    put("cache/setup-0.0.25.json", json.dumps({"mode": "docker", "blood": here, "arch": "amd64", "image": "sha256:0",
+    put("bin/docker", "#!/bin/sh\ncase \"$1\" in version) echo %s;; run) %s;; *) echo sha256:0;; esac\n" % (ARCH, worker), 0o755)
+    put("cache/setup-0.0.25.json", json.dumps({"mode": "docker", "blood": here, "arch": ARCH, "image": "sha256:0",
                                                "user": None, "loader": None, "loader_target": None}))
     put("port", "not a script", 0o755)
     return {"PATH": f"{here}/bin:{os.environ['PATH']}", "BLOODIFY_CACHE": f"{here}/cache"}

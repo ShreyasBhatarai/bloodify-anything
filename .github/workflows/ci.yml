@@ -75,9 +75,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -88,12 +88,23 @@ jobs:
         with:
           python-version: "3.14"
       - run: bin/bloodify setup
-      - working-directory: port
+      - run: sh port/build.sh test
+      - name: Put the port beside that Python version
         run: |
-          ../bin/bloodify blood -- test
-          ../bin/bloodify blood -- build --release bloodify.main.main -o bloodify
-          ../bin/bloodify blood -- build --release bloodify.drive.main -o drive
-      - run: cp -R port before/port
-      - run: python3 before/port/check/fuzz.py before/port/drive
-      - run: python3 before/port/check/worker.py before/port/bloodify
-      - run: python3 before/port/check/main.py before/port/bloodify
+          cp -R port before/port
+          echo "BLOODIFY=$(ls "$PWD"/before/port/out/bloodify-*)" >> "$GITHUB_ENV"
+          echo "DRIVE=$(ls "$PWD"/before/port/out/drive-*)" >> "$GITHUB_ENV"
+      - run: python3 before/port/check/fuzz.py "$DRIVE"
+      - run: python3 before/port/check/worker.py "$BLOODIFY"
+      - run: python3 before/port/check/main.py "$BLOODIFY"
+        if: always()
+      - run: python3 before/port/check/test_core.py
+        if: always()
+      - run: python3 before/port/check/toolchain.py "$BLOODIFY" "$DRIVE"
+        if: always()
+      - run: python3 before/port/check/mixed.py "$BLOODIFY"
+        if: always()
+      - run: python3 before/port/check/stop.py "$BLOODIFY"
+        if: always()
+      - run: python3 before/port/check/stock.py "$BLOODIFY"
+        if: always()

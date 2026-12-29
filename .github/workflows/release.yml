@@ -11,6 +11,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
@@ -31,10 +32,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         working-directory: port
         run: |
-          mkdir stand-in
-          for n in clang cc; do cp mac/clang.sh stand-in/$n; chmod +x stand-in/$n; done
-          blood=$(ls -d ~/.cache/bloodify/blood/*/)
-          CAP=$PWD/objects PATH=$PWD/stand-in:$blood:$PATH blood build bloodify.main.main --target macos-x64 -o program || true
+          chmod +x mac/clang.sh  # keeps the object files instead of linking them
+          CAP=$PWD/objects BLOOD_CC=$PWD/mac/clang.sh ~/.cache/bloodify/blood/*/blood build bloodify.main.main --target macos-x64 -o program || true
           ls objects/*.o
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'ubuntu-latest'

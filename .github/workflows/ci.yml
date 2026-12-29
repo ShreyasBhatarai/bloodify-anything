@@ -5,6 +5,9 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   core:
     strategy:
@@ -80,31 +83,30 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          ref: 2b874c31cb90e1557ef4b5c144b4484d1cb8011c  # the Python version that the port follows so far
-          path: before
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
       - run: bin/bloodify setup
       - run: sh port/build.sh test
-      - name: Put the port beside that Python version
-        run: |
-          cp -R port before/port
-          echo "BLOODIFY=$(ls "$PWD"/before/port/out/bloodify-*)" >> "$GITHUB_ENV"
-          echo "DRIVE=$(ls "$PWD"/before/port/out/drive-*)" >> "$GITHUB_ENV"
-      - run: python3 before/port/check/fuzz.py "$DRIVE"
-      - run: python3 before/port/check/worker.py "$BLOODIFY"
-      - run: python3 before/port/check/main.py "$BLOODIFY"
-        if: always()
-      - run: python3 before/port/check/test_core.py
-        if: always()
-      - run: python3 before/port/check/toolchain.py "$BLOODIFY" "$DRIVE"
-        if: always()
-      - run: python3 before/port/check/mixed.py "$BLOODIFY"
-        if: always()
-      - run: python3 before/port/check/stop.py "$BLOODIFY"
-        if: always()
-      - run: python3 before/port/check/stock.py "$BLOODIFY"
-        if: always()
+      - run: |
+          echo "BLOODIFY=$(ls "$PWD"/port/out/bloodify-*)" >> "$GITHUB_ENV"
+          echo "DRIVE=$(ls "$PWD"/port/out/drive-*)" >> "$GITHUB_ENV"
+      # The tests use a stand-in for Docker, so the Linux program that a Mac needs beside its own can be empty.
+      - run: touch port/out/bloodify-linux-arm64
+        if: runner.os == 'macOS'
+      - run: python3 port/check/fuzz.py "$DRIVE"
+        if: always() && env.BLOODIFY
+      - run: python3 port/check/worker.py "$BLOODIFY"
+        if: always() && env.BLOODIFY
+      - run: python3 port/check/main.py "$BLOODIFY"
+        if: always() && env.BLOODIFY
+      - run: python3 port/check/test_core.py
+        if: always() && env.BLOODIFY
+      - run: python3 port/check/toolchain.py "$BLOODIFY" "$DRIVE"
+        if: always() && env.BLOODIFY
+      - run: python3 port/check/mixed.py "$BLOODIFY"
+        if: always() && env.BLOODIFY
+      - run: python3 port/check/stop.py "$BLOODIFY"
+        if: always() && env.BLOODIFY
+      - run: python3 port/check/stock.py "$BLOODIFY"
+        if: always() && env.BLOODIFY

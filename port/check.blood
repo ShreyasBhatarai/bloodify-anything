@@ -297,6 +297,7 @@ pub fn run(move project: bloodify.project.Project, port: bloodify.side.Start, se
     fails { bloodify.side.Broken, std.sys.IoError, bloodify.cases.Damaged, bloodify.cases.Usage } {
     let begin = std.sys.Clock.now()
     let argv = bloodify.original.argv(project)?
+    let source = bloodify.literals.source(project)?
     let jobs = bloodify.side.jobs()
     let stable: Vec<bloodify.cases.Case> = []
     let unstable: Vec<bloodify.outcome.Unstable> = []
@@ -309,9 +310,9 @@ pub fn run(move project: bloodify.project.Project, port: bloodify.side.Start, se
     }
     let paths = own_paths(argv)
     let host = bloodify.side.host()?
-    let pair = bloodify.side.Pair.new(bloodify.side.Start { worker: host, cmd: argv }, port, jobs)?
+    let pair = bloodify.side.Pair.new(bloodify.side.Start { worker: host, cmd: argv }, port, jobs, false)?
     let c = Check {
-        project, seconds, end: begin, varier: bloodify.vary.Varier.new(stable, seed), pair, jobs, own_paths: paths, found: [],
+        project, seconds, end: begin, varier: bloodify.vary.Varier.new(stable, seed, source), pair, jobs, own_paths: paths, found: [],
         counts: bloodify.outcome.Counts {}, unstable, codes: Set.new(), shapes: [], used: bloodify.outcome.Used {},
     }
     let stopped = ""
@@ -338,6 +339,7 @@ pub fn run(move project: bloodify.project.Project, port: bloodify.side.Start, se
     let outcome = bloodify.outcome.Outcome {
         counts: c.counts, failures, unstable: c.unstable.clone(), exit_codes: codes, shapes: bloodify.text.sorted_set(c.shapes.clone()),
         used: c.used, stopped, error, seconds: bloodify.json.float_text(took), seed: "$seed",
+        speed: .None, size: .None,
     }
     Result { outcome, project: c.project }
 }

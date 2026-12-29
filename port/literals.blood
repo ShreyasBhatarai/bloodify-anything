@@ -1,0 +1,176 @@
+namespace bloodify.literals
+
+// Values taken from the source of the original: its limits and special words are where ports go wrong.
+
+/// Strings, and a third of the numbers, kept from the source.
+const MOST: u64 = 1000
+/// Characters. Longer strings are nearly always messages.
+const LONGEST: u64 = 30
+/// Bytes read of each file of the original.
+const MOST_SOURCE: u64 = 1 << 20
+/// Digits that Python's Decimal keeps of a sum.
+const PRECISION: u64 = 28
+
+const SUFFIXES: [u32; 8] = [102, 70, 108, 76, 117, 85, 100, 68]  // fFlLuUdD
+
+/// `numbers` has each number of the source with its neighbours.
+pub struct Literals { numbers: Vec<Vec<u32>>, strings: Vec<Vec<u32>> }
+
+fn word_at(t: [u32], i: u64) -> bool { i < t.len() && bloodify.unicode.is_word(t[i]) }
+
+fn digit_at(t: [u32], i: u64) -> bool { i < t.len() && bloodify.unicode.is_decimal(t[i]) }
+
+/// Where the quoted string that starts at `from` ends, or 0 if it does not end on its line.
+fn string_end(t: [u32], from: u64) -> u64 {
+    let i = from + 1
+    while i < t.len() && t[i] != 10 {
+        if t[i] == t[from] { return i + 1 }
+        if t[i] == 92 {
+            i += 1
+            if i < t.len() && t[i] == 10 { return 0 }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Where the number that starts at `from` ends: \d[\d_]*(\.\d+)?([eE][+-]?\d\d?)?
+fn number_end(t: [u32], from: u64) -> u64 {
+    let i = from
+    while digit_at(t, i) || (i > from && i < t.len() && t[i] == 95) { i += 1 }
+    if i > from && i < t.len() && t[i] == 46 && digit_at(t, i + 1) {
+        i += 1
+        while digit_at(t, i) { i += 1 }
+    }
+    if i > from && i < t.len() && (t[i] == 101 || t[i] == 69) {
+        let sign: u64 = if i + 1 < t.len() && (t[i + 1] == 43 || t[i + 1] == 45) { 1 } else { 0 }
+        if digit_at(t, i + 1 + sign) { i += 2 + sign + if digit_at(t, i + 2 + sign) { 1u64 } else { 0 } }
+    }
+    i
+}
+
+fn is_plain_number(t: [u32]) -> bool {
+    for c in t { if c >= 128 { return false } }
+    !t.is_empty() && number_end(t, 0) == t.len()
+}
+
+fn unescaped(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == 92 && i + 1 < t.len() {
+            i += 1
+            c = match t[i] { 110 => 10, 116 => 9, 114 => 13, x => x }
+        }
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+/// digits / 10^scale without an exponent.
+fn plain(is_negative: bool, digits: str, scale: i64) -> str {
+    let sign = if is_negative { "-" } else { "" }
+    if scale <= 0 { return if digits == "0" { "0" } else { "$sign$digits${std.text.repeat("0", (0 - scale).to_u64())}" } }
+    let places = scale.to_u64()
+    let all = "${std.text.repeat("0", (places + 1).saturating_sub(digits.len()))}$digits"
+    "$sign${all[0..all.len() - places]}.${all[all.len() - places..all.len()]}"
+}
+
+/// n / 10^scale, rounded as Python's Decimal rounds a sum: 28 digits, and a half to the even digit.
+fn rounded(n: std.bigint.BigInt, scale: i64) -> str {
+    let digits = n.abs().to_str()
+    if digits.len() <= PRECISION { return plain(n.is_neg(), digits, scale) }
+    let left = scale - (digits.len() - PRECISION).to_i64()
+    let rest = digits[PRECISION..digits.len()].clone()
+    let half = "5${std.text.repeat("0", rest.len() - 1)}"
+    let head = std.bigint.BigInt.parse(digits[0..PRECISION]) ?? std.bigint.BigInt.zero()
+    let is_odd = !head.bit_and(std.bigint.BigInt.one()).is_zero()
+    if rest > half || (rest == half && is_odd) { head = head.add(std.bigint.BigInt.one()) }
+    let kept = head.to_str()
+    if kept.len() > PRECISION { plain(n.is_neg(), kept[0..PRECISION].clone(), left - 1) } else { plain(n.is_neg(), kept, left) }
+}
+
+/// The number between the two that differ from it by 1 in its last digit.
+fn near(t: [u32]) -> Vec<str> {
+    let digits = ""
+    let places: i64 = 0  // digits after the point, less the exponent
+    let exponent = ""
+    let after_point = false
+    let in_exponent = false
+    for c in t {
+        if c == 95 || c == 43 { continue }
+        if c == 46 { after_point = true; continue }
+        if c == 101 || c == 69 { in_exponent = true; continue }
+        let shown = bloodify.text.show([c])
+        if in_exponent { exponent.push(shown) } else {
+            digits.push(shown)
+            if after_point { places += 1 }
+        }
+    }
+    if in_exponent { places -= std.num.parse_i64(exponent) ?? 0 }
+    if places < 0 {
+        digits.push(std.text.repeat("0", (0 - places).to_u64()))
+        places = 0
+    }
+    let n = std.bigint.BigInt.parse(digits) ?? std.bigint.BigInt.zero()
+    let one = std.bigint.BigInt.one()
+    [rounded(n.sub(one), places), plain(false, n.to_str(), places), rounded(n.add(one), places)]
+}
+
+/// Strings that could be a path, a file name or a flag are left out, and so are templates.
+fn is_harmless(s: Vec<u32>) -> bool {
+    !s.is_empty() && s.len() <= LONGEST && !bloodify.text.has(s, 123) && bloodify.tokens.outside(s).is_empty()
+        && !bloodify.vary.is_flag(s) && !bloodify.vary.is_path([c for c in s if c != 47], [])
+}
+
+/// The values in a program's source: quoted strings on one line, and numbers that are not part of a name, as most
+/// languages write them.
+pub fn find(t: [u32]) -> Literals {
+    let out = Literals { numbers: [], strings: [] }
+    let seen_numbers: Set<str> = Set.new()
+    let seen_strings: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        let end: u64 = 0
+        let value: Vec<u32> = []
+        // A ' after two letters is an apostrophe, as in don't.
+        if c == 34 || c == 96 || (c == 39 && !(i > 1 && word_at(t, i - 1) && word_at(t, i - 2))) {
+            end = string_end(t, i)
+            if end > 0 { value = unescaped(t[i + 1..end - 1]) }
+        } else if bloodify.unicode.is_decimal(c) && !(i > 0 && (word_at(t, i - 1) || t[i - 1] == 46)) {
+            let to = number_end(t, i)
+            end = to
+            while end < t.len() && end < to + 3 && SUFFIXES[0..8].any(|s| s == t[end]) { end += 1 }
+            if word_at(t, end) || (end < t.len() && t[end] == 46) { end = 0 } else {
+                value = t[i..to].to_vec()
+                if !is_plain_number(value) { value = [] }  // only quoted, other digits are a text
+            }
+        }
+        if end == 0 { i += 1; continue }
+        i = end
+        if value.len() <= LONGEST && is_plain_number(value) {
+            if out.numbers.len() < 3 * MOST {
+                for x in near(value) { if seen_numbers.insert(x.clone()) { out.numbers.push(bloodify.text.of(x)) } }
+            }
+        } else if out.strings.len() < MOST && is_harmless(value) && seen_strings.insert(bloodify.text.show(value)) {
+            out.strings.push(value)
+        }
+    }
+    out
+}
+
+/// The text of the original's files: those its command names, except compiled programs.
+pub fn source(p: bloodify.project.Project) -> Vec<u32>
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bloodify.cases.Damaged, bloodify.cases.Usage } {
+    let out: Vec<u32> = []
+    for path in bloodify.original.argv(p)? {
+        if !bloodify.record.is_file(path) { continue }
+        let data = bloodify.record.read_start(path, MOST_SOURCE)?
+        if data.contains(0) { continue }
+        out.append_move(bloodify.text.of(std.text.from_utf8_lossy(data)))
+    }
+    out
+}

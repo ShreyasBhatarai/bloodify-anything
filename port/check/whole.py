@@ -16,6 +16,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from times import untimed  # noqa: E402
+
 APP = """import sys
 data = sys.stdin.read()
 print(sys.argv[1:], len(data.split()))
@@ -68,7 +71,7 @@ def main():
             with open(path, "rb") as f:
                 data = f.read()
             with open(path, "wb") as f:
-                f.write(re.sub(rb'(\n "seconds": )[\d.]+', rb"\1N", plain(data)))
+                f.write(re.sub(rb'(\n "seconds": )[\d.]+', rb"\1N", plain(untimed(data.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape"))))
     sys.stdout.buffer.write(plain(p.stdout))
     sys.stderr.buffer.write(plain(p.stderr))
     return p.returncode

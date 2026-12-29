@@ -12,7 +12,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SIDES = {"python": [sys.executable, os.path.join(HERE, "../../bloodify/worker.py")], "port": [os.path.abspath(sys.argv[1]), "--worker"]}
+SIDES = {"python": [sys.executable, os.path.join(os.path.dirname(os.path.dirname(HERE)), "bloodify", "worker.py")], "port": [os.path.abspath(sys.argv[1]), "--worker"]}
 PY = [sys.executable, "-c"]
 CAT = [*PY, "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"]
 ARGS = [*PY, "import os, sys; print([os.fsencode(a) for a in sys.argv[1:]])"]
@@ -68,8 +68,8 @@ RUNS = {
 }
 
 
-def feed(argv, cmd, timeout, cases, jobs):
-    lines = [{"cmd": cmd, "timeout": timeout, "jobs": jobs}, *cases]
+def feed(argv, cmd, timeout, cases, jobs, **more):
+    lines = [{"cmd": cmd, "timeout": timeout, "jobs": jobs, **more}, *cases]
     p = subprocess.run(argv, input="".join(json.dumps(x) + "\n" for x in lines).encode(), capture_output=True, timeout=120)
     answers = [json.loads(x) for x in p.stdout.splitlines()]
     for a in answers:  # the folder has a random name; output that was cut is not the same twice
@@ -141,6 +141,18 @@ signal.signal(signal.SIGINT, signal.SIG_DFL)
 for number in (signal.SIGTERM, signal.SIGINT):
     for odd in ([], ["\udcff"]):
         compare(f"stopped by {number.name} {odd}", *(stopped(argv, number, odd) for argv in SIDES.values()))
+
+
+def times(argv):
+    """The answer with the time in it, and whether it is right for a program that sleeps for 0.3 seconds."""
+    got = feed(argv, ["/bin/sh", "-c", "sleep 0.3"], 10, [case()] * 3, 1, time=True)
+    spent = [a.pop("seconds", 0) for a in got["answers"]]
+    print("sleep 0.3 took", *spent)
+    return got, [0.3 <= s < 0.5 and round(s, 6) == s for s in spent]
+
+
+compare("time", *map(times, SIDES.values()))
+compare("time: false", *(feed(argv, CAT, 10, [case()], 1, time=False) for argv in SIDES.values()))
 compare("no input", *(subprocess.run(argv, input=b"", capture_output=True).returncode for argv in SIDES.values()))
 print(f"worker: {good} of {total} runs match")
 sys.exit(good != total)

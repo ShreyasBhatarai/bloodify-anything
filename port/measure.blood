@@ -1,0 +1,148 @@
+namespace bloodify.measure
+
+// Speed and size of the original and the port, for the report.
+
+/// Runs of each program.
+const RUNS: u64 = 20
+/// Fewer say too little.
+const LEAST: u64 = 5
+/// No new run is started after this many nanoseconds.
+const LONGEST: u64 = 10_000_000_000
+
+/// Seconds of each run. `docker`: the port ran in a container, so its times are not those of this computer.
+pub struct Speed { original: Vec<f64>, port: Vec<f64>, cases: i64, machine: str, docker: bool }
+
+/// Bytes of the port, and of the original's files inside the project that its command names.
+pub struct Size { original: i64, port: i64 }
+
+/// The system and its version, as Python's platform module names them, but on Linux without the C library.
+fn machine() -> str needs { std.sys.Fs } {
+    let is_arm = std.os.host_cpu() is .Aarch64
+    if std.os.target() is .MacOs {
+        let about = std.sys.Fs.read_text("/System/Library/CoreServices/SystemVersion.plist") ?? ""
+        let version = try {
+            let rest = std.text.split_once(about, "<key>ProductVersion</key>")?.after.clone()
+            let value = std.text.split_once(rest, "<string>")?.after.clone()
+            std.text.split_once(value, "</string>")?.before.clone()
+        } catch { _ => "unknown" }
+        return "macOS-$version ${if is_arm { "arm64" } else { "x86_64" }}"
+    }
+    let release = std.text.trim(std.sys.Fs.read_text("/proc/sys/kernel/osrelease") ?? "unknown")
+    let arch = if is_arm { "aarch64" } else { "x86_64" }
+    "Linux-$release-$arch $arch"
+}
+
+fn take(mut pair: bloodify.side.Pair, cases: Vec<bloodify.cases.Case>, signals: std.sys.SignalWatcher) -> (Vec<f64>, Vec<f64>)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, bloodify.posix.Libc } fails { bloodify.side.Broken } {
+    let original: Vec<f64> = []
+    let port: Vec<f64> = []
+    let _first = pair.time(cases[0], signals)?  // not counted: the first run also reads the program from disk
+    let end = std.sys.Clock.now() + LONGEST
+    for i in 0..RUNS {
+        if std.sys.Clock.now() > end { break }
+        let (a, b) = pair.time(cases[i % cases.len()], signals)?
+        original.push(a)
+        port.push(b)
+    }
+    (original, port)
+}
+
+/// Runs both programs in turns, one at a time. None if a worker failed or there were too few runs.
+pub fn speed(original: bloodify.side.Start, port: bloodify.side.Start, cases: Vec<bloodify.cases.Case>, signals: std.sys.SignalWatcher)
+    -> Option<Speed> needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Random, bloodify.posix.Libc }
+    fails { bloodify.side.Broken } {
+    if cases.is_empty() { return .None }
+    let pair = try { bloodify.side.Pair.new(original, port, 1, true)? } catch {
+        bloodify.side.Broken.Worker { .. } => return .None,
+        e => fail e,
+    }
+    let taken: Result<(Vec<f64>, Vec<f64>), bloodify.side.Broken> = try { .Ok(take(mut pair, cases, signals)?) } catch { e => .Err(e) }
+    pair.close(taken is .Err(_))
+    match taken {
+        .Err(e) => if e is .Stopped { fail e } else { .None },
+        .Ok((a, b)) => if a.len() < LEAST { .None } else {
+            .Some(Speed {
+                cases: std.num.min(cases.len(), a.len()).to_i64(), original: a, port: b, machine: machine(),
+                docker: port.worker != original.worker,
+            })
+        },
+    }
+}
+
+fn length(path: Vec<u32>) -> i64 needs { std.sys.Fs } fails { bloodify.cases.Usage, std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(bloodify.record.os_path(path)?)?.len.to_i64()
+}
+
+pub fn size(p: bloodify.project.Project, port: Vec<u32>) -> Size
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bloodify.cases.Damaged, bloodify.cases.Usage } {
+    let inside = bloodify.text.of("${p.root}/")
+    let total: i64 = 0
+    for path in bloodify.text.sorted_set(bloodify.original.argv(p)?) {
+        if bloodify.text.starts_with(path, inside) && bloodify.record.is_file(path) { total += length(path)? }
+    }
+    Size { original: total, port: length(port)? }
+}
+
+fn milliseconds(times: Vec<f64>) -> str {
+    let t = sorted(times)
+    let n = t.len()
+    let median = if n == 0 { 0.0 } else if n % 2 == 1 { t[n / 2] } else { (t[n / 2 - 1] + t[n / 2]) / 2.0 }
+    "${std.text.fmt_f64_fixed_ties_even(1000.0 * median, 1)} ms"
+}
+
+fn sorted(times: Vec<f64>) -> Vec<f64> {
+    let t = times.clone()
+    t.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    t
+}
+
+/// A quartile, as Python's statistics.quantiles computes it.
+fn quartile(times: Vec<f64>, i: u64) -> f64 requires times.len() >= 2 {
+    let t = sorted(times)
+    let place = i * (t.len() + 1)
+    let j = std.num.clamp(place / 4, 1, t.len() - 1)
+    let above = place.to_f64() - (j * 4).to_f64()
+    (t[j - 1] * (4.0 - above) + t[j] * above) / 4.0
+}
+
+/// Which is quicker, only if the middle halves of the two sets of runs do not touch.
+fn verdict(original: Vec<f64>, port: Vec<f64>) -> str {
+    if original.len() >= 2 && port.len() >= 2 {
+        if quartile(port, 3) < quartile(original, 1) { return "The port was quicker." }
+        if quartile(port, 1) > quartile(original, 3) { return "The port was slower." }
+    }
+    "The difference is within the noise of these runs, so neither is quicker."
+}
+
+/// With one digit after the point, and commas between thousands.
+fn kilobytes(bytes: i64) -> str {
+    let shown = std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1000.0, 1)
+    let whole = shown.len() - 2
+    let out = ""
+    for i in 0..whole {
+        if i > 0 && (whole - i) % 3 == 0 { out.push(",") }
+        out.push(shown[i..i + 1])
+    }
+    "$out${shown[whole..shown.len()]} kB"
+}
+
+/// Lines for the report about what was measured.
+pub fn describe(speed: Option<Speed>, size: Option<Size>) -> Vec<str> {
+    let out: Vec<str> = []
+    if speed is .Some(s) {
+        let times = "original ${milliseconds(s.original)}, port ${milliseconds(s.port)}"
+        let how = "Median of ${s.port.len()} runs of each, one at a time, on ${s.cases} recorded case(s)."
+        out.push("- Time per run, start of the program included: $times. $how")
+        out.push(if s.docker {
+            "- The original ran on this computer (${s.machine}) and the port in a Linux container on it, so these two times cannot be compared with each other."
+        } else {
+            "- Both ran on this computer (${s.machine}). ${verdict(s.original, s.port)}"
+        })
+    }
+    if size is .Some(z) {
+        let original = if z.original == 0 { "" } else { "The original's files named in its command are ${kilobytes(z.original)}. " }
+        let rest = "Anything else either needs to run, such as a language runtime or shared libraries, is not counted."
+        out.push("- Size: the port is one file of ${kilobytes(z.port)}. $original$rest")
+    }
+    out
+}

@@ -14,6 +14,8 @@ pub struct Change { name: Vec<u32>, data: Option<str> }
 /// What a program did with one case. `out`, `err` and the contents of files are base64.
 pub struct Answer {
     id: Vec<u32>, code: i64, out: str, err: str, files: Vec<Change>, timeout: bool = false, truncated: bool = false,
+    /// How long the program ran, if the worker was asked for it. Never stored.
+    seconds: f64 = 0.0,
 }
 
 /// One input. `stdin` and the contents of files are base64. The parts after `files` are only on stored cases.
@@ -168,6 +170,7 @@ pub fn answer_from(v: bloodify.json.Value) -> Answer fails { Damaged } {
         id: if find(v, "id") is .Some(_) { text_field(v, "id")? } else { [] }, code: int_field(v, "code")?,
         out: b64_field(v, "out")?, err: b64_field(v, "err")?, files, timeout: bool_field(v, "timeout")?,
         truncated: if find(v, "truncated") is .Some(_) { bool_field(v, "truncated")? } else { false },
+        seconds: if find(v, "seconds") is .Some(s) { if s is .Float { value } { value } else { 0.0 } } else { 0.0 },
     }
 }
 

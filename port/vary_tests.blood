@@ -6,7 +6,7 @@ fn stored(args: Vec<Vec<u32>>, stdin: str) -> bloodify.cases.Case {
 }
 
 test "a seed gives Python's variations" {
-    let v = Varier.new([stored([[53]], "a 1\nb 2\n")], std.bigint.BigInt.from_u64(3))
+    let v = Varier.new([stored([[53]], "a 1\nb 2\n")], std.bigint.BigInt.from_u64(3), [])
     let texts: Vec<str> = []
     for _i in 0..4u64 {
         let .Some(c) = v.next() else { assert false; return }
@@ -17,7 +17,7 @@ test "a seed gives Python's variations" {
 }
 
 test "no cases, no variations" {
-    let v = Varier.new([], std.bigint.BigInt.zero())
+    let v = Varier.new([], std.bigint.BigInt.zero(), [])
     assert v.next() is .None
 }
 

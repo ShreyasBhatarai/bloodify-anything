@@ -11,8 +11,10 @@ import subprocess
 import sys
 import tempfile
 
+from times import untimed
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-SIDES = {"python": [sys.executable, os.path.join(HERE, "../../bin/bloodify")], "port": [os.path.abspath(sys.argv[1])]}
+SIDES = {"python": [sys.executable, os.path.join(os.path.dirname(os.path.dirname(HERE)), "bin", "bloodify")], "port": [os.path.abspath(sys.argv[1])]}
 APP = """import sys
 args = sys.argv[1:]
 if args[:1] == ["crash"]:
@@ -111,7 +113,7 @@ def make(folder, files):
 def plain(s):
     """Without what differs from run to run: seconds, random numbers, and the b that Python puts before the name of a program.
     Also without the quotes that some versions of Python put around the choices of an argument."""
-    s = re.sub(r"\(choose from [^)]*\)", lambda m: m[0].replace("'", ""), s)
+    s = re.sub(r"\(choose from [^)]*\)", lambda m: m[0].replace("'", ""), untimed(s))
     s = re.sub(r'"(out|err)": "([A-Za-z0-9+/=]+)"', lambda m: f'"{m[1]}": {base64.b64decode(m[2])!r}', s)
     s = re.sub(r"(\(seed \d+, )[\d.]+ s", r"\1N s", s)
     s = re.sub(r'"seconds": [\d.]+', '"seconds": N', s)

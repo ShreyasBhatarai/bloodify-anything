@@ -7,7 +7,7 @@ pub const CAP: u64 = 4 * 1024 * 1024
 
 const MS: u64 = 1_000_000
 
-pub struct Ran { code: i64 = 0, out: std.bytes.Bytes, err: std.bytes.Bytes, timed_out: bool = false, truncated: bool = false }
+pub struct Ran { code: i64 = 0, out: std.bytes.Bytes, err: std.bytes.Bytes, timed_out: bool = false, truncated: bool = false, nanoseconds: u64 = 0 }
 
 /// The programs that run now, as process ids.
 pub struct Running { pids: Vec<u32> }
@@ -65,6 +65,7 @@ pub fn execute(argv: Vec<std.bytes.Bytes>, data: [u8], cwd: str, trouble: str, t
     let options = std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true,
     }
+    let begin = std.sys.Clock.now()
     // Under the lock, so that a worker that is told to stop knows every program.
     let started: Result<std.sys.IoChild, std.sys.IoError> = running.with { mut r =>
         try {
@@ -75,7 +76,7 @@ pub fn execute(argv: Vec<std.bytes.Bytes>, data: [u8], cwd: str, trouble: str, t
     }
     let c = match started { .Ok(c) => c, .Err(e) => fail bloodify.posix.failed(e, shown) }
     let pid = c.pid()
-    let end = std.sys.Clock.now() + timeout
+    let end = begin + timeout
     let r = Ran { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
     let sent: u64 = 0
     let feeding = true
@@ -116,6 +117,7 @@ pub fn execute(argv: Vec<std.bytes.Bytes>, data: [u8], cwd: str, trouble: str, t
     }
     bloodify.posix.kill_group(pid)
     if ended is .None { ended = c.wait_within(5_000 * MS) ?? .None }
+    r.nanoseconds = std.sys.Clock.now() - begin
     running.with { mut r => r.pids.retain(|p| p != pid) }
     c.abort()
     r.code = code_of(ended ?? .Unknown)

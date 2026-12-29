@@ -20,6 +20,7 @@ pub struct Used { stdin: bool = false, input_files: bool = false, stderr: bool =
 pub struct Outcome {
     counts: Counts, failures: Vec<Failure>, unstable: Vec<Unstable>, exit_codes: Vec<i64>, shapes: Vec<Vec<u32>>,
     used: Used, stopped: str, error: str, seconds: str, seed: str,
+    speed: Option<bloodify.measure.Speed>, size: Option<bloodify.measure.Size>,
 }
 
 /// A text, or "" for null.
@@ -45,6 +46,36 @@ fn failure_from(v: bloodify.json.Value) -> Failure fails { bloodify.cases.Damage
     }
 }
 
+fn times_from(v: bloodify.json.Value, name: str) -> Vec<f64> fails { bloodify.cases.Damaged } {
+    let out: Vec<f64> = []
+    for x in bloodify.cases.list_field(v, name)? {
+        out.push(match x {
+            .Float { value } => value,
+            .Int { digits } => std.num.parse_f64(digits) ?? 0.0,
+            _ => fail bloodify.cases.Damaged { why: "'$name' is not a list of times" },
+        })
+    }
+    if out.is_empty() { fail bloodify.cases.Damaged { why: "'$name' has no times" } }
+    out
+}
+
+/// A part of the result that can be missing or null.
+fn some(v: bloodify.json.Value, name: str) -> Option<view bloodify.json.Value> {
+    let .Some(x) = bloodify.cases.find(v, name) else { return .None }
+    if x is .Null { .None } else { .Some(x) }
+}
+
+fn speed_from(v: bloodify.json.Value) -> bloodify.measure.Speed fails { bloodify.cases.Damaged } {
+    bloodify.measure.Speed {
+        original: times_from(v, "original")?, port: times_from(v, "port")?, cases: bloodify.cases.int_field(v, "cases")?,
+        machine: bloodify.text.show(bloodify.cases.text_field(v, "machine")?), docker: bloodify.cases.bool_field(v, "docker")?,
+    }
+}
+
+fn size_from(v: bloodify.json.Value) -> bloodify.measure.Size fails { bloodify.cases.Damaged } {
+    bloodify.measure.Size { original: bloodify.cases.int_field(v, "original")?, port: bloodify.cases.int_field(v, "port")? }
+}
+
 pub fn from_json(v: bloodify.json.Value) -> Outcome fails { bloodify.cases.Damaged } {
     let n = bloodify.cases.field(v, "counts")?
     let u = bloodify.cases.field(v, "used")?
@@ -62,6 +93,8 @@ pub fn from_json(v: bloodify.json.Value) -> Outcome fails { bloodify.cases.Damag
         },
         stopped: text_or_none(v, "stopped")?, error: text_or_none(v, "error")?,
         seconds: number_text(v, "seconds")?, seed: number_text(v, "seed")?,
+        speed: if some(v, "speed") is .Some(s) { .Some(speed_from(s)?) } else { .None },
+        size: if some(v, "size") is .Some(z) { .Some(size_from(z)?) } else { .None },
     }
     for f in bloodify.cases.list_field(v, "failures")? { out.failures.push(failure_from(f)?) }
     for x in bloodify.cases.list_field(v, "unstable")? {
@@ -99,11 +132,18 @@ fn list<T>(items: Vec<T>, f: |T| -> bloodify.json.Value) -> bloodify.json.Value 
     bloodify.json.Value.List { items: out }
 }
 
+fn speed_value(s: bloodify.measure.Speed) -> bloodify.json.Value {
+    object(["original", "port", "cases", "machine", "docker"], [
+        list(s.original, |x| bloodify.json.Value.Float { value: x }), list(s.port, |x| bloodify.json.Value.Float { value: x }),
+        int(s.cases), text(s.machine), bloodify.json.Value.Bool { value: s.docker },
+    ])
+}
+
 /// `port_sha256` and `cases`, the keys of all recorded cases, tell later whether the result is still true.
 pub fn to_json(o: Outcome, port_sha256: str, cases: Vec<str>) -> bloodify.json.Value {
     let n = o.counts
     let u = o.used
-    object(["counts", "failures", "unstable", "exit_codes", "shapes", "used", "stopped", "error", "seconds", "seed", "port_sha256", "cases"], [
+    let result = object(["counts", "failures", "unstable", "exit_codes", "shapes", "used", "stopped", "error", "seconds"], [
         object(["recorded", "recorded_failed", "varied", "varied_failed", "varied_unstable", "unfinished", "crashed"], [
             int(n.recorded), int(n.recorded_failed), int(n.varied), int(n.varied_failed), int(n.varied_unstable),
             int(n.unfinished), int(n.crashed),
@@ -120,6 +160,17 @@ pub fn to_json(o: Outcome, port_sha256: str, cases: Vec<str>) -> bloodify.json.V
             bloodify.json.Value.Bool { value: u.stderr }, bloodify.json.Value.Bool { value: u.files_written },
         ]),
         some_text(o.stopped), some_text(o.error), bloodify.json.Value.Float { value: std.num.parse_f64(o.seconds) ?? 0.0 },
+    ])
+    let .Object { members } = result else { return result }
+    let all = members.clone()
+    let add = object(["speed", "size", "seed", "port_sha256", "cases"], [
+        if o.speed is .Some(s) { speed_value(s) } else { bloodify.json.Value.Null },
+        if o.size is .Some(z) { object(["original", "port"], [int(z.original), int(z.port)]) } else { bloodify.json.Value.Null },
         bloodify.json.Value.Int { digits: o.seed.clone() }, text(port_sha256), list(cases, |c| text(c)),
     ])
+    let .Object { members: more } = add else { return result }
+    // As in the original, a wrong port has no "speed" at all, and null means that measuring failed.
+    let skipped = if bloodify.report.clean(o) { "" } else { "speed" }
+    for m in more { if bloodify.text.show(m.key) != skipped { all.push(m.clone()) } }
+    bloodify.json.Value.Object { members: all }
 }

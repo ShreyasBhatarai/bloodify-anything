@@ -12,7 +12,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..") if "BLOODIFY_ORIGINAL" not in os.environ else os.environ["BLOODIFY_ORIGINAL"])
+sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)) if "BLOODIFY_ORIGINAL" not in os.environ else os.environ["BLOODIFY_ORIGINAL"])
 from bloodify import compare  # noqa: E402
 from bloodify.project import b64, make_case, text  # noqa: E402
 
@@ -114,6 +114,18 @@ def random_input(r):
             "files": {f"d/{i}{random_text(r, 2).replace('/', '').replace('..', '')}": b64(raw(random_text(r, 6))) for i in range(r.randrange(3))}}
 
 
+def random_times(r, i):
+    return [r.choice([0.001, 0.00225, 0.02]) * (1 + r.random() / 2 ** r.randrange(9)) + i * r.choice([0, 0.01]) for _ in range(r.choice([5, 6, 7, 20]))]
+
+
+def measured(r):
+    """Speed and size as a check keeps them, or parts of them: a wrong port has no speed."""
+    speed = {"original": random_times(r, 0), "port": random_times(r, 1), "cases": r.randrange(1, 21), "machine": "macOS-12.7.6 x86_64",
+             "docker": r.random() < 0.3}
+    size = {"original": r.choice([0, 950, 48213]), "port": r.choice([50, 1000, 999950, 1234567, 10 ** 9 + 250])}
+    return r.choice([{}, {"speed": None, "size": size}, {"speed": speed, "size": size}, {"speed": speed, "size": size}, {"size": size}])
+
+
 def random_outcome(r):
     n = {k: r.choice([0, 0, 1, 3, 250]) for k in ("recorded", "recorded_failed", "varied", "varied_failed", "varied_unstable", "unfinished", "crashed")}
     failures = []
@@ -125,7 +137,7 @@ def random_outcome(r):
             "exit_codes": sorted(r.sample([0, 1, 2, -9, 255], r.randrange(4))), "shapes": sorted({random_text(r, 4) for _ in range(r.randrange(3))}),
             "used": {k: r.random() < 0.5 for k in ("stdin", "input files", "stderr", "files written")},
             "stopped": r.choice([None, "time was up", "stopped early: é"]), "error": r.choice([None, None, None, "it broke\nbadly"]),
-            "seconds": r.choice([0.0, 5.3, 61.0, 1200.4, 3]), "seed": r.choice([0, 7, 999999, 10 ** 30, -3])}
+            "seconds": r.choice([0.0, 5.3, 61.0, 1200.4, 3]), "seed": r.choice([0, 7, 999999, 10 ** 30, -3]), **measured(r)}
 
 
 def reports(r, n):
@@ -193,7 +205,26 @@ def recorded(r, args):
 ARGS = ["report", "data.csv", "--top", "-n", "5", "-5", "1.5", "a/b", "é", "in", "x.y", "", "Straße", "a.b\n", "..", "~u", "-1.2.3", "٣", "x\udcff"]
 
 
+CODE = ['"', "'", "`", "\\", "\n", " ", " ", "(", ",", ".", "-", "+", "_", "/", "{", "e", "E", "f", "UL", "x", "don't", "0", "1", "7", "42", "٣", "é",
+        "1.50", "0.0", "1e30", "2E-7", "1_000", "9" * 28, "4" * 27 + "50", "1234567890.12345678901234567", '"VIP10"', "'gold'", "`a b`",
+        "'100'", '"-n"', '"x.csv"', '"/etc/x"', '"../y"', '"a\\tb"', '"1.5e3"', "'it''s'", '"~u"', "\udcff", "'٣'", "0e5", "12.5f", "3.L"]
+
+
+def code(r, most):
+    return raw("".join(r.choice(CODE) for _ in range(r.randrange(most))))
+
+
+def sources(r, n):
+    for _ in range(n):
+        yield ["literals"], code(r, 40), {}
+    yield ["literals"], b"".join(b'"w%d" %d\n' % (i, i) for i in range(4000)), {}
+
+
 def varies(r, n):
+    for _ in range(n):  # with values from the source of the original
+        files = {"app.py": code(r, 60), "lib.py": code(r, 9), "tool": r.choice([b"\x7fELF\0'word' 77", b"\xff 'caf\xe9' \xe2\x82 88"]),
+                 ".bloodify/config.json": raw(json.dumps({"original": r.sample(["./tool", "app.py", "lib.py", "sh", "none.py"], 3)}))}
+        yield ["vary", str(r.randrange(10 ** 6)), str(r.choice([5, 200]))], b"", {**recorded(r, ARGS), **files}
     for _ in range(n):
         yield ["vary", str(r.randrange(10 ** 6)), str(r.choice([5, 60]))], b"", recorded(r, ARGS)
     empty = {"stdin": "", "files": {"in": ""}, "expected": random_answer(r), "unstable": False, "id": "c1"}
@@ -209,7 +240,7 @@ def shrinks(r, n):
         yield ["shrink", needle, str(r.choice([1, 2, 4]))], b"", recorded(r, ARGS)
 
 
-KINDS = {"text": texts, "json": jsons, "shell": shells, "random": randoms, "report": reports, "add": adds, "original": originals,
+KINDS = {"text": texts, "literals": sources, "json": jsons, "shell": shells, "random": randoms, "report": reports, "add": adds, "original": originals,
          "vary": varies, "shrink": shrinks}
 
 

@@ -9,7 +9,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # A fixed copy can stand in for the one in this checkout, which may change while a long comparison runs.
-sys.path.insert(0, os.environ.get("BLOODIFY_ORIGINAL") or os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.environ.get("BLOODIFY_ORIGINAL") or os.path.dirname(os.path.dirname(HERE)))
 from bloodify import compare, project, report, vary  # noqa: E402
 
 
@@ -96,9 +96,21 @@ def original(args):
         print(without_folder(ascii(a)))
 
 
+def source():
+    try:
+        return project.Project().source()
+    except (project.UsageError, OSError, ValueError):
+        return ""
+
+
+def literals(_):
+    numbers, strings = vary.literals(sys.stdin.buffer.read().decode("utf-8", "surrogateescape"))
+    print(*map(ascii, numbers), "strings", *map(ascii, strings), sep="\n")
+
+
 def variations(args):
     seed, count = whole(args, 0), small(args, 1, 2000)
-    v = vary.Varier([c for c in project.Project().cases if not c.get("unstable")], seed)
+    v = vary.Varier([c for c in project.Project().cases if not c.get("unstable")], seed, source())
     for _ in range(count):
         c = v.next() if v.cases else None  # as Check.vary does
         if c is None:
@@ -130,7 +142,7 @@ def render(args):
 
 
 if __name__ == "__main__":
-    commands = {"text": text, "json": parse, "shell": shell, "random": draw, "add": add, "original": original,
+    commands = {"text": text, "literals": literals, "json": parse, "shell": shell, "random": draw, "add": add, "original": original,
                 "report": render, "vary": variations, "shrink": smaller}
     try:
         if "".join(sys.argv[1:2]) not in commands:

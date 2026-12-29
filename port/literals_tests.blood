@@ -1,0 +1,14 @@
+namespace bloodify.literals
+
+fn shown(items: Vec<Vec<u32>>) -> str { std.text.join([bloodify.text.show(x) for x in items], "|") }
+
+test "numbers come with their neighbours" {
+    let found = find(bloodify.text.of("if (n > 100) x1 = 2.50f; v1.2.3 \"0\" 1e30 1E-2"))
+    assert shown(found.numbers) == "99|100|101|2.49|2.50|2.51|-1|0|1|1${std.text.repeat("0", 30)}|0.00|0.01|0.02"
+    assert found.strings.is_empty()
+}
+
+test "strings without paths, flags and templates" {
+    let found = find(bloodify.text.of("'gold' \"a\\tb\" don't 'x' `/etc/x` '--all' \"{n} left\" 'notes.txt' \"open\n'gold'"))
+    assert shown(found.strings) == "gold|a\tb|x" && found.numbers.is_empty()
+}

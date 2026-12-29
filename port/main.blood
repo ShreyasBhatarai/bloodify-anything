@@ -36,7 +36,7 @@ fn check(root: str, a: bloodify.args.Parsed, signals: std.sys.SignalWatcher) -> 
     let _checked = bloodify.original.argv(p)?
     let content = bloodify.record.read_file(path)?
     let start = if content.len() > 1 && content[0] == '#' && content[1] == '!' {  // a plain script runs on this machine
-        bloodify.side.Start { worker: bloodify.side.host()?, cmd: [path] }
+        bloodify.side.Start { worker: bloodify.side.host()?, cmd: [path.clone()] }
     } else {
         try { bloodify.toolchain.port(bloodify.text.show(path))? } catch {
             bloodify.release.Problem { why } => fail bloodify.side.Broken.Worker { why },
@@ -50,6 +50,13 @@ fn check(root: str, a: bloodify.args.Parsed, signals: std.sys.SignalWatcher) -> 
     p.save_config()?
     let sha = std.enc.hex_str(std.crypto.sha256(content))
     let r = bloodify.check.run(move p, start, seconds, seed, signals)?
+    if bloodify.report.clean(r.outcome) {  // the speed of a wrong port means nothing
+        let steady = [c.clone() for c in r.project.cases if !r.outcome.unstable.any(|u| u.id == c.id)]
+        let fine = [c.clone() for c in steady if c.expected is .Some(e) && e.code == 0]  // errors often end a program early
+        let original = bloodify.side.Start { worker: bloodify.side.host()?, cmd: bloodify.original.argv(r.project)? }
+        r.outcome.speed = bloodify.measure.speed(original, start, if fine.is_empty() { steady } else { fine }, signals)?
+    }
+    r.outcome.size = .Some(bloodify.measure.size(r.project, path)?)
     let result = bloodify.outcome.to_json(r.outcome, sha, keys(r.project))
     bloodify.project.write(root, "last-check.json", "${bloodify.json.dump(result, bloodify.json.Layout { indent: .Some(1) })}\n")?
     for f in r.outcome.failures { std.sys.Stdio.write_out("${bloodify.report.show(f)}\n")? }

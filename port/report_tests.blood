@@ -12,6 +12,7 @@ fn outcome() -> bloodify.outcome.Outcome {
         failures: [], unstable: [], exit_codes: [0], shapes: [[0xe9]],
         used: bloodify.outcome.Used { stdin: true, input_files: true, stderr: true, files_written: true },
         stopped: "time was up", error: "", seconds: "1.5", seed: "7",
+        speed: .None, size: .Some(bloodify.measure.Size { original: 2500, port: 1234567 }),
     }
 }
 
@@ -20,6 +21,15 @@ test "a clean check" {
     let text = render(c, ["old"])
     assert clean(c) && text.starts_with("# Bloodify report\n\nWARNING: old\n\nNo difference found in 12 inputs.")
     assert text.contains("(seed 7, 1.5 s, time was up)") && text.contains("used the form `\\xe9`") && !text.contains("## Failing")
+}
+
+test "speed and size" {
+    let c = outcome()
+    let text = render(c, [])
+    assert text.contains("## Speed and size\n\n- Size: the port is one file of 1,234.6 kB. The original's files") && text.contains("\n- speed\n")
+    c.speed = .Some(bloodify.measure.Speed { original: [0.02, 0.02], port: [0.001, 0.001], cases: 1, machine: "M", docker: false })
+    text = render(c, [])
+    assert text.contains("- Both ran on this computer (M). The port was quicker.\n") && text.contains("speed on other inputs")
 }
 
 test "nothing compared is not clean" {

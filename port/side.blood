@@ -16,7 +16,7 @@ pub enum Broken {
     Stopped
 }
 
-/// One worker process that runs one program, `jobs` cases at a time.
+/// One worker process that runs one program, `jobs` cases at a time. `time`: its answers say how long each took.
 pub struct Side {
     priv name: str, priv process: std.sys.IoChild, priv jobs: u64, priv started: bool, priv ended: bool, priv first: str,
     /// The name of its container, if it runs in one: a name of our own, to be able to remove exactly this one.
@@ -35,7 +35,7 @@ pub fn host() -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
 /// tenth and leave a small computer no room; 4 at most keeps memory use low.
 pub fn jobs() -> u64 needs { std.os.Libc } { std.num.clamp(std.os.cpu_count() / 2, 1, 4) }
 
-pub fn Side.new(name: str, start: Start, jobs: u64) -> Side needs { std.sys.Process, std.sys.Random } fails { Broken } {
+pub fn Side.new(name: str, start: Start, jobs: u64, time: bool) -> Side needs { std.sys.Process, std.sys.Random } fails { Broken } {
     let argv = start.worker.clone()
     let container = ""
     if argv.len() > 1 && argv[0] == "docker" && argv[1] == "run" {
@@ -53,7 +53,7 @@ pub fn Side.new(name: str, start: Start, jobs: u64) -> Side needs { std.sys.Proc
     let cmd = bloodify.json.dump(bloodify.cases.args_value(start.cmd), bloodify.json.Layout {})
     Side {
         name: name.clone(), process, jobs, started: false, ended: false,
-        first: "{\"cmd\": $cmd, \"timeout\": ${bloodify.kind.TIMEOUT}, \"jobs\": $jobs}\n",
+        first: "{\"cmd\": $cmd, \"timeout\": ${bloodify.kind.TIMEOUT}, \"jobs\": $jobs${if time { ", \"time\": true" } else { "" }}}\n",
         container, out: std.bytes.Bytes.new(), said: std.bytes.Bytes.new(),
     }
 }
@@ -192,10 +192,10 @@ pub struct Both { original: bloodify.cases.Answer, port: bloodify.cases.Answer }
 
 pub struct Pair { priv original: Side, priv port: Side }
 
-pub fn Pair.new(original: Start, port: Start, jobs: u64) -> Pair
+pub fn Pair.new(original: Start, port: Start, jobs: u64, time: bool) -> Pair
     needs { std.sys.Process, std.sys.Random, bloodify.posix.Libc } fails { Broken } {
-    let first = Side.new("original", original, jobs)?
-    let second = try { Side.new("port", port, jobs)? } catch { e => { first.close(false); fail e } }
+    let first = Side.new("original", original, jobs, time)?
+    let second = try { Side.new("port", port, jobs, time)? } catch { e => { first.close(false); fail e } }
     Pair { original: first, port: second }
 }
 
@@ -217,6 +217,14 @@ pub fn Pair.run(mut p: Pair, cases: Vec<bloodify.cases.Case>, signals: std.sys.S
     let out: Vec<Both> = []
     for i in 0..a.answers.len() { out.push(Both { original: a.answers[i].clone(), port: b.answers[i].clone() }) }
     out
+}
+
+/// Seconds that each program takes for one case, one after the other.
+pub fn Pair.time(mut p: Pair, case: bloodify.cases.Case, signals: std.sys.SignalWatcher) -> (f64, f64)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, bloodify.posix.Libc } fails { Broken } {
+    let a = p.original.run([case.clone()], signals)?
+    let b = p.port.run([case.clone()], signals)?
+    (a[0].seconds, b[0].seconds)
 }
 
 pub fn Pair.close(move p: Pair, now: bool) needs { std.sys.Process, bloodify.posix.Libc } {

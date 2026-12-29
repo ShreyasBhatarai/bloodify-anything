@@ -1,0 +1,14 @@
+namespace bloodify.measure
+
+test "says which is quicker only if the runs are clearly apart" {
+    let slow: Vec<f64> = [0.010, 0.012, 0.011, 0.013, 0.0145]
+    let quick: Vec<f64> = [0.001, 0.002, 0.0015, 0.0025, 0.0035]
+    assert verdict(slow, quick) == "The port was quicker." && verdict(quick, slow) == "The port was slower."
+    assert verdict(slow, slow).starts_with("The difference is within the noise")
+    assert quartile([5.0, 1.0, 4.0, 2.0, 3.0], 1) == 1.5 && milliseconds(slow) == "12.0 ms"
+}
+
+test "sizes are easy to read" {
+    assert kilobytes(0) == "0.0 kB" && kilobytes(1234567) == "1,234.6 kB" && kilobytes(123456) == "123.5 kB"
+    assert describe(.None, .None).is_empty()
+}

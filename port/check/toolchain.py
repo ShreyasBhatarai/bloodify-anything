@@ -16,6 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import test_toolchain as t  # noqa: E402
+from times import untimed  # noqa: E402
 from bloodify import loader, toolchain  # noqa: E402
 
 PORT, DRIVER = [os.path.abspath(p) for p in sys.argv[1:3]]
@@ -125,8 +126,13 @@ def failures(top):
         "empty state": (ok, None, {"setup-%s.json" % toolchain.VERSION: "null"}),
         "blood is gone": (ok, None, {"setup-%s.json" % toolchain.VERSION: state.replace('"/"', '"/no/such"')}),
     }
+    shows = 'case "$1" in version) echo amd64;; image) ;; *) printf "<%s> " "$@"; echo;; esac'  # the arguments of `docker run`
+    for name, more in ("an image without git", {}), ("an image with git", {"git": True}):
+        cases[name] = shows, None, {"setup-%s.json" % toolchain.VERSION: json.dumps({**json.loads(state), **more})}
+    verbs = [["pkg", verb, "x"] for verb in ("add", "fetch", "lock", "update")]
+    verbs += [["build"], ["run", "pkg", "add"], ["pkg"], ["pkg", "why", "add"], ["add"], ["pkg", "Add"]]
     for name, (docker, curl, files) in cases.items():
-        for args in (["setup"], ["blood", "--", "--version"], ["blood"]):
+        for args in [["blood", *v] for v in verbs] if docker == shows else (["setup"], ["blood", "--", "--version"], ["blood"]):
             seen = []
             for program in ([sys.executable, PYTHON], [PORT]):
                 bin, cache, folder = [os.path.join(top, n) for n in ("bin", "cache", "folder")]
@@ -173,7 +179,7 @@ def real(top):
                      ["record", "--original", "python3 app.py", "--case", ""], ["check", "--port", "hi.bin", "--seconds", "0", "--seed", "1"],
                      ["record", "--case", "me"], ["check", "--port", "hi.bin", "--seconds", "0", "--seed", "1"], ["report"]):
             code, out, err = command(program, cache, args, folder)
-            results.append((args, code, re.sub(r"[\d.]+ s\b|[\d.]+ ?ms\b", "N s", out), re.sub(r"[\d.]+ ?m?s\b", "N s", err)))
+            results.append((args, code, re.sub(r"[\d.]+ s\b|[\d.]+ ?ms\b", "N s", untimed(out)), re.sub(r"[\d.]+ ?m?s\b", "N s", err)))
         codes = [r[1] for r in results if len(r) == 4]
         if [bool(x) for x in codes] != [False, True, False, False, False, False, True, True]:
             print("not the expected exit codes, so this compares only refusals: %r" % codes)

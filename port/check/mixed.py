@@ -11,6 +11,7 @@ import sys
 os.environ.pop("BLOODIFY", None)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_core as t  # noqa: E402
+from times import untimed  # noqa: E402
 
 BINARY = os.path.abspath(sys.argv[1])
 WORKERS = {"python": t.WORKER, "port": [BINARY, "--worker"]}
@@ -29,7 +30,7 @@ for comparer, command in (("python", t.COMMAND), ("port", [BINARY])):
             os.remove("port")
             shutil.copy("/bin/cat", "port")
             code, out = t.run("check", "--port", "port", "--seconds", "0", "--seed", "1", **env)
-            last = json.dumps(t.last()).replace(os.getcwd(), "HERE")
+            out, last = untimed(out), untimed(json.dumps(t.last())).replace(os.getcwd(), "HERE")
             seen[comparer, worker] = code, re.sub(r"[\d.]+ s,", "N s,", out).replace(os.getcwd(), "HERE"), re.sub(r'"seconds": [\d.]+', "", last)
 for pair, result in seen.items():
     print("comparer %s, worker of the port %s: exit %d, %s" % (*pair, result[0], result[1].strip().splitlines()[-1]))

@@ -90,9 +90,23 @@ fn stable_cases(root: str) -> Vec<bloodify.cases.Case> needs { std.sys.Fs } fail
     p.cases
 }
 
+/// The original's source, or nothing if the project has no original.
+fn source(root: str) -> Vec<u32> needs { std.sys.Env, std.sys.Fs } {
+    try { bloodify.literals.source(bloodify.project.Project.open(root)?)? } catch { _ => [] }
+}
+
+fn literals(t: Vec<u32>) -> str {
+    let found = bloodify.literals.find(t)
+    let out = ""
+    for x in found.numbers { out.push("${bloodify.text.ascii(x)}\n") }
+    out.push("strings\n")
+    for x in found.strings { out.push("${bloodify.text.ascii(x)}\n") }
+    out
+}
+
 /// Prints `count` variations of the recorded cases.
-fn vary(root: str, seed: std.bigint.BigInt, count: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, bloodify.cases.Damaged } {
-    let v = bloodify.vary.Varier.new(stable_cases(root)?, seed)
+fn vary(root: str, seed: std.bigint.BigInt, count: u64) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bloodify.cases.Damaged } {
+    let v = bloodify.vary.Varier.new(stable_cases(root)?, seed, source(root))
     let out = ""
     for _i in 0..count {
         let .Some(c) = v.next() else { out.push("no more\n"); break }
@@ -111,7 +125,7 @@ fn holds(c: bloodify.cases.Case, needle: Vec<u32>) -> bool {
 fn shrink(root: str, needle: str, jobs: u64) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bloodify.cases.Damaged } {
     let cases = stable_cases(root)?
-    let v = bloodify.vary.Varier.new(cases, std.bigint.BigInt.zero())
+    let v = bloodify.vary.Varier.new(cases, std.bigint.BigInt.zero(), [])
     let wanted = bloodify.text.of(needle)
     let out = ""
     for c in cases {
@@ -146,6 +160,7 @@ fn run(root: str, args: Vec<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.
     try {
         match what {
             "text" => Reply { out: text_functions(stdin_text()?) },
+            "literals" => Reply { out: literals(stdin_text()?) },
             "json" => json(stdin_text()?),
             "shell" => shell(stdin_text()?),
             "random" => Reply { out: random(whole(rest, 0)?, small(rest, 1, 2000)?) },

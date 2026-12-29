@@ -348,6 +348,36 @@ time.sleep(float(sys.argv[2])); print(sys.argv[2])""", *[make_case([shared, x]) 
         assert not got and p.returncode and "unsafe" in p.stderr, p
 
 
+def test_speed_and_size():
+    with project():
+        record_two()
+        port("import time\ntime.sleep(0.2)\n" + ORIGINAL)
+        assert run("check", "--port", "port", "--seconds", "0")[0] == 0
+        code, out = run("report")
+        s, z = last()["speed"], last()["size"]
+        assert len(s["original"]) == len(s["port"]) >= 5 and min(s["port"]) > 0.2 > min(s["original"]), s
+        assert z == {"original": len(ORIGINAL), "port": os.path.getsize("port")}, z
+        assert "The port was slower" in out and "one at a time" in out and "speed on other inputs" in out, out
+        port("print(1)\n")
+        assert run("check", "--port", "port", "--seconds", "0")[0] == 1
+        out = run("report")[1]
+        assert "Time per run" not in out and "- speed\n" in out and "Size: the port" in out, out
+
+
+def test_source_values():
+    """A mistake at a limit that only the source of the original names is found, and so is one in a special word."""
+    app = "n, word = input().split()\nprint('many' if int(n) > 4711 else 'few', 'free' if word == 'staff' else 'full')\n"
+    for change in (("> 4711", ">= 4711"), ("'staff'", "'nobody'")):
+        with project(app):
+            put("in", "3 guest\n")
+            assert run("record", "--original", "python3 app.py", "--stdin", "in")[0] == 0
+            port(app)
+            assert run("check", "--port", "port", "--seconds", "3", "--seed", "1")[0] == 0
+            port(app.replace(*change))
+            code, out = run("check", "--port", "port", "--seconds", "40", "--seed", "1")
+            assert code == 1 and "stdout" in out, out
+
+
 def test_vary_is_safe():
     """The original notes every input it gets: none may hold a path or an option that was not in a recorded case."""
     sys.path.insert(0, ROOT)

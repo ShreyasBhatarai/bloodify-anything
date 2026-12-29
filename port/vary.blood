@@ -1,6 +1,6 @@
 namespace bloodify.vary
 
-// Seeded variations of recorded cases. Knows nothing about any app or file format. Only stdin, file contents,
+// Seeded variations of recorded cases, with values taken from the original's source. Knows nothing about any app or file format. Only stdin, file contents,
 // and arguments that are neither paths nor flags change. Every random draw is made in the same order as in
 // the Python original, so a seed gives the same variations.
 
@@ -29,7 +29,7 @@ const CR_LF: [u32; 2] = [13, 10]
 const LF: [u32; 1] = [10]
 const CR: [u32; 1] = [13]
 
-fn is_flag(arg: Vec<u32>) -> bool { arg.len() > 0 && arg[0] == 45 && !bloodify.tokens.is_number(arg) }
+pub fn is_flag(arg: Vec<u32>) -> bool { arg.len() > 0 && arg[0] == 45 && !bloodify.tokens.is_number(arg) }
 
 /// \.\w{1,8}$ which, in Python, also matches before a line end that is the last character
 fn has_extension(arg: Vec<u32>) -> bool {
@@ -40,7 +40,7 @@ fn has_extension(arg: Vec<u32>) -> bool {
     from > 0 && arg[from - 1] == 46 && end > from && end - from < 9
 }
 
-fn is_path(arg: Vec<u32>, files: Vec<bloodify.cases.File>) -> bool {
+pub fn is_path(arg: Vec<u32>, files: Vec<bloodify.cases.File>) -> bool {
     for f in files { if f.name == arg { return true } }
     bloodify.text.has(arg, 47) || bloodify.text.has(arg, 92) || bloodify.text.starts_with(arg, [126])
         || bloodify.text.starts_with(arg, [46, 46]) || (has_extension(arg) && !bloodify.tokens.is_number(arg))
@@ -72,9 +72,21 @@ fn free_args(c: bloodify.cases.Case) -> Vec<u64> { [i for i in 0..c.args.len() i
 pub struct Varier {
     r: bloodify.random.Random, cases: Vec<bloodify.cases.Case>, weights: Vec<u64>, lines: Vec<Vec<u32>>,
     numbers: Vec<Vec<u32>>, words: Vec<Vec<u32>>, args: Vec<Vec<u32>>, known: Vec<Vec<u32>>, seen: Set<str>,
+    /// Numbers of the source with their neighbours, its strings, and the numbers that could be a limit for a length.
+    near: Vec<Vec<u32>>, literals: Vec<Vec<u32>>, lengths: Vec<u64>,
 }
 
-pub fn Varier.new(cases: Vec<bloodify.cases.Case>, seed: std.bigint.BigInt) -> Varier {
+/// The numbers from 1 to 200, written with digits only.
+fn lengths_of(near: Vec<Vec<u32>>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in near {
+        let n = std.num.parse_i64(bloodify.text.show(x)) ?? 0
+        if n > 0 && n <= 200 { out.push(n.to_u64()) }
+    }
+    out
+}
+
+pub fn Varier.new(cases: Vec<bloodify.cases.Case>, seed: std.bigint.BigInt, source: [u32]) -> Varier {
     let lines: Vec<Vec<u32>> = []
     let numbers: Vec<Vec<u32>> = []
     let words: Vec<Vec<u32>> = []
@@ -105,7 +117,9 @@ pub fn Varier.new(cases: Vec<bloodify.cases.Case>, seed: std.bigint.BigInt) -> V
         // Inputs the original accepts reach more of the program than inputs it rejects.
         weights.push(if c.expected is .Some(a) && a.code == 0 { 4 } else { 1 })
     }
+    let found = bloodify.literals.find(source)
     Varier {
+        near: found.numbers.clone(), literals: found.strings.clone(), lengths: lengths_of(found.numbers),
         r: bloodify.random.Random.new(seed), cases: cases.clone(), weights, lines: bloodify.text.sorted_set(move lines),
         numbers: bloodify.text.sorted_set(move numbers), words: bloodify.text.sorted_set(move words),
         args: bloodify.text.sorted_set(move args), known: bloodify.text.sorted_set(move known), seen,
@@ -155,12 +169,14 @@ fn change(mut v: Varier, mut case: bloodify.cases.Case, simple: bool) {
     if !free.is_empty() && (sites == 0 || v.r.unit() < 0.2) {
         let i = free[v.r.below(free.len())]
         let old = case.args[i].clone()
-        let new = if v.r.unit() < 0.7 {
+        let known_share = if !v.near.is_empty() && bloodify.tokens.is_number(old) { 0.4 } else { 0.7 }
+        let new = if v.r.unit() < known_share {
             v.args[v.r.below(v.args.len())].clone()
         } else if bloodify.tokens.is_number(old) {
             number(mut v, old)
         } else {
-            word(mut v, old)
+            // A word of the source could be a command that nobody chose to run, so it is not used here.
+            word(mut v, old, false)
         }
         if is_safe_arg(v, new, old, case.files) { case.args[i] = new }
         return
@@ -198,6 +214,10 @@ fn any_of(mut v: Varier, options: Vec<Vec<u32>>) -> Vec<u32> { options[v.r.below
 
 /// Something to put in place of a number.
 fn number(mut v: Varier, old: Vec<u32>) -> Vec<u32> {
+    if !v.near.is_empty() && v.r.unit() < 0.3 {
+        let sign: Vec<u32> = if v.r.below(4) == 3 { [45] } else { [] }
+        return join(sign, v.near[v.r.below(v.near.len())])
+    }
     let kind = v.r.unit()
     if kind < 0.35 { return pick(mut v, LIKELY) }
     if kind < 0.5 { return pick(mut v, INTS) }
@@ -215,8 +235,13 @@ fn number(mut v: Varier, old: Vec<u32>) -> Vec<u32> {
     ])
 }
 
-/// Something to put in place of a word.
-fn word(mut v: Varier, old: Vec<u32>) -> Vec<u32> {
+/// Something to put in place of a word. `use_source`: also a string of the source.
+fn word(mut v: Varier, old: Vec<u32>, use_source: bool) -> Vec<u32> {
+    if use_source && !v.literals.is_empty() && v.r.unit() < 0.3 { return v.literals[v.r.below(v.literals.len())].clone() }
+    if !v.lengths.is_empty() && !old.is_empty() && v.r.unit() < 0.05 {  // as long as a limit in the source
+        let n = v.lengths[v.r.below(v.lengths.len())]
+        return [old[i % old.len()] for i in 0..n]
+    }
     let kind = v.r.unit()
     if kind < 0.35 { return pick_word(mut v) }
     if kind < 0.6 && !v.words.is_empty() { return v.words[v.r.below(v.words.len())].clone() }
@@ -234,10 +259,21 @@ fn word(mut v: Varier, old: Vec<u32>) -> Vec<u32> {
 fn edit(mut v: Varier, s: Vec<u32>, simple: bool) -> Vec<u32> {
     if simple {
         let parts = bloodify.tokens.tokens(s)
-        let spots = [i for i in 0..parts.len() if bloodify.tokens.is_number(parts[i])]
-        if !spots.is_empty() {
+        let numbers = [i for i in 0..parts.len() if bloodify.tokens.is_number(parts[i])]
+        if (!v.near.is_empty() || !v.literals.is_empty()) && v.r.unit() < 0.6 {  // one value of the source, in any place
+            let spots = numbers.clone()
+            for i in 0..parts.len() { if bloodify.unicode.is_alpha(parts[i][0]) { spots.push(i) } }
+            if !spots.is_empty() {
+                let i = spots[v.r.below(spots.len())]
+                let share = if numbers.contains(i) { 0.7 } else { 0.1 }
+                let use_number = !v.near.is_empty() && (v.literals.is_empty() || v.r.unit() < share)
+                parts[i] = if use_number { v.near[v.r.below(v.near.len())].clone() } else { v.literals[v.r.below(v.literals.len())].clone() }
+                return bloodify.text.concat(parts)
+            }
+        }
+        if !numbers.is_empty() {
             let new = pick(mut v, LIKELY)
-            parts[spots[v.r.below(spots.len())]] = new
+            parts[numbers[v.r.below(numbers.len())]] = new
             return bloodify.text.concat(parts)
         }
     }
@@ -298,14 +334,17 @@ fn edit_token(mut v: Varier, s: Vec<u32>) -> Vec<u32> {
     } else if kind == 0 {
         parts[i] = number(mut v, old)
     } else if kind == 1 && old[0] == 34 && v.r.unit() < 0.7 {  // keep the quotes
-        let new = word(mut v, old.slice(1, old.len() - 1))
+        let new = word(mut v, old.slice(1, old.len() - 1), true)
         parts[i] = join(join(QUOTE, bloodify.text.replace(new, QUOTE, [34, 34], std.u64.MAX)), QUOTE)
     } else if kind == 1 {
-        parts[i] = word(mut v, old)
+        parts[i] = word(mut v, old, true)
     } else {
         let other = parts[v.r.below(parts.len())].clone()
         let extra = pick_word(mut v)
-        parts[i] = any_of(mut v, [[], join(old, old), join(SPACE, old), join(old, SPACE), other, join(old, extra)])
+        let special = if v.literals.is_empty() { pick_word(mut v) } else { v.literals[v.r.below(v.literals.len())].clone() }
+        parts[i] = any_of(mut v, [
+            [], join(old, old), join(SPACE, old), join(old, SPACE), other, join(old, extra), join(old, special),
+        ])
     }
     bloodify.text.concat(parts)
 }
@@ -330,7 +369,11 @@ fn edit_lines(mut v: Varier, s: Vec<u32>) -> Vec<u32> {
             lines[i] = lines[j].clone()
             lines[j] = one
         }
-        3 => lines.insert(i, known_line(mut v, lines)) ?? (),
+        3 => {
+            let new = known_line(mut v, lines)
+            if !v.literals.is_empty() && v.r.unit() < 0.5 { new = join(v.literals[v.r.below(v.literals.len())], LF) }
+            lines.insert(i, new) ?? ()
+        }
         _ => {  // first half of one line with the second half of another
             let a = bloodify.tokens.tokens(lines[i])
             let b = bloodify.tokens.tokens(known_line(mut v, lines))

@@ -2,7 +2,7 @@ namespace bloodify.record
 
 // Stores what the original does with one input, or with many from a file.
 
-fn os_path(path: Vec<u32>) -> std.path.OsPath fails { bloodify.cases.Usage } {
+pub fn os_path(path: Vec<u32>) -> std.path.OsPath fails { bloodify.cases.Usage } {
     let .Some(b) = bloodify.text.encode(path) else {
         fail bloodify.cases.Usage { why: "cannot read ${bloodify.text.show(path)}: the name is not UTF-8" }
     }
@@ -15,6 +15,18 @@ pub fn read_file(path: Vec<u32>) -> Vec<u8> needs { std.sys.Fs } fails { bloodif
         std.sys.IoError { kind, .. } => fail bloodify.cases.Usage { why: "cannot read ${bloodify.text.show(path)}: ${kind.message()}" },
         _ => ?,
     }
+    into.into_vec()
+}
+
+/// At most the first `most` bytes.
+pub fn read_start(path: Vec<u32>, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, bloodify.cases.Usage } {
+    let file = std.sys.Fs.open_os(os_path(path)?, .Read)?
+    let into = std.bytes.Bytes.new()
+    let trouble: Option<std.sys.IoError> = .None
+    try { while into.len() < most && std.sys.Fs.read_some(file, mut into)? > 0 {} } catch { e => { trouble = .Some(e) } }
+    std.sys.Fs.close(move file)?
+    if trouble is .Some(e) { fail std.sys.IoError { kind: e.kind, path: bloodify.text.show(path) } }
+    into.truncate(most)
     into.into_vec()
 }
 
@@ -204,7 +216,7 @@ pub fn run(root: str, a: bloodify.args.Parsed, signals: std.sys.SignalWatcher)
     }
     if a.value("--original") is .Some(line) { bloodify.original.set(mut p, line)? }
     let start = bloodify.side.Start { worker: bloodify.side.host()?, cmd: bloodify.original.argv(p)? }
-    let side = bloodify.side.Side.new("original", start, bloodify.side.jobs())?
+    let side = bloodify.side.Side.new("original", start, bloodify.side.jobs(), false)?
     let bad = try { store(mut p, cases, mut side, signals)? } catch {
         bloodify.side.Broken.Stopped => { side.close(true); fail bloodify.side.Broken.Stopped },
         e => { side.close(false); fail e },

@@ -2,9 +2,9 @@ namespace bloodify.worker
 
 // Runs one program on many cases. Protocol: docs/design.md. An extra key "truncated" is true when output passed the
 // limit and the program was stopped. The first line may hold "jobs": how many cases run at once (default 1); answers
-// keep the order of the cases. Anything that prevents a case from running ends the worker with a message.
+// keep the order of the cases. "time" there adds "seconds", from start to end of the program, to each answer. Anything that prevents a case from running ends the worker with a message.
 
-struct Config { cmd: Vec<std.bytes.Bytes>, shown: str, timeout: u64, jobs: u64 }
+struct Config { cmd: Vec<std.bytes.Bytes>, shown: str, timeout: u64, jobs: u64, time: bool }
 
 /// One line from stdin and its place.
 struct Job { at: u64, line: Vec<u8> }
@@ -48,7 +48,8 @@ fn config(line: Vec<u8>) -> Config fails { Bad, bloodify.json.Bad, bloodify.case
     let .Some(timeout) = seconds(bloodify.cases.field(v, "timeout")?) else { fail Bad { why: "'timeout' is not a time" } }
     let jobs = if bloodify.cases.find(v, "jobs") is .Some(_) { bloodify.cases.int_field(v, "jobs")? } else { 1 }
     if jobs < 1 || jobs > 64 { fail Bad { why: "'jobs' is not from 1 to 64" } }
-    Config { cmd, shown: "[${std.text.join(shown, ", ")}]", timeout, jobs: jobs.to_u64() }
+    let time = bloodify.cases.find(v, "time") is .Some(_) && bloodify.cases.bool_field(v, "time")?
+    Config { cmd, shown: "[${std.text.join(shown, ", ")}]", timeout, jobs: jobs.to_u64(), time }
 }
 
 /// The path without empty parts and dots, or `None` if it could lead out of the folder.
@@ -101,7 +102,9 @@ fn run_in(root: str, c: Config, case: bloodify.json.Value, running: std.sync.Mut
     let shown = bloodify.json.dump(id, bloodify.json.Layout {})
     let out = "{\"id\": $shown, \"code\": ${r.code}, \"out\": \"${bloodify.cases.b64(r.out.view_of())}\", "
     out.push("\"err\": \"${bloodify.cases.b64(r.err.view_of())}\", \"files\": {${std.text.join(changed, ", ")}}, ")
-    out.push("\"timeout\": ${r.timed_out}, \"truncated\": ${r.truncated || after.big}}\n")
+    out.push("\"timeout\": ${r.timed_out}, \"truncated\": ${r.truncated || after.big}")
+    if c.time { out.push(", \"seconds\": ${bloodify.json.float_text(std.f64.round(r.nanoseconds.to_f64() / 1000.0) / 1.0e6)}") }
+    out.push("}\n")
     out
 }
 

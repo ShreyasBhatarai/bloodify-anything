@@ -70,3 +70,30 @@ jobs:
           (cd blood-anything && sh build.sh)
           python3 tests/score.py bloodify/out blood-anything/out
           python3 tests/speed.py
+  port:
+    name: Build Bloodify in Blood and compare it with the Python version
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 2b874c31cb90e1557ef4b5c144b4484d1cb8011c  # the Python version that the port follows so far
+          path: before
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: bin/bloodify setup
+      - working-directory: port
+        run: |
+          ../bin/bloodify blood -- test
+          ../bin/bloodify blood -- build --release bloodify.main.main -o bloodify
+          ../bin/bloodify blood -- build --release bloodify.drive.main -o drive
+      - run: cp -R port before/port
+      - run: python3 before/port/check/fuzz.py before/port/drive
+      - run: python3 before/port/check/worker.py before/port/bloodify
+      - run: python3 before/port/check/main.py before/port/bloodify

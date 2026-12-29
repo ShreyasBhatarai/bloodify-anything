@@ -1,0 +1,336 @@
+namespace bloodify.mcp
+
+// `bloodify mcp`: the other commands as tools for an agent, over the Model Context Protocol on stdin and stdout.
+// One task reads and answers, so that a ping or a cancellation is heard during a call. Another runs the calls, one
+// after another: two checks at once would disturb each other. Each call starts this program again.
+
+/// Must be that of .claude-plugin/plugin.json; check/mcp.py compares them.
+const VERSION: str = "0.2.0"
+/// Since this version every request names its version, and there is no `initialize`.
+const MODERN: str = "2026-07-28"
+/// Those with `initialize`, newest first. 2025-03-26 is left out: it wants lists of messages, which no other version has.
+const LEGACY: str = "2025-11-25 2025-06-18 2024-11-05"
+const META: str = "io.modelcontextprotocol/"
+
+const MAX_LINE: u64 = 1 << 20
+/// What an answer can hold of each stream of a program, in bytes.
+const MAX_OUTPUT: u64 = 40_000
+const MS: u64 = 1_000_000
+/// How long a stopped call has to stop its own programs and containers.
+const GRACE: u64 = 15_000 * MS
+
+/// A call that waits or runs. `key` is its id as JSON.
+pub struct Call { id: bloodify.json.Value, key: str, tool: str, argv: Vec<str>, folder: str, modern: bool }
+
+pub enum Reply { Nothing, Say { value: bloodify.json.Value }, Run { call: Call }, Cancel { key: str } }
+
+/// An error of the protocol.
+struct Refused { code: i64, why: str, data: bloodify.json.Value = bloodify.json.Value.Null }
+
+fn text(s: str) -> bloodify.json.Value { bloodify.json.Value.Text { value: bloodify.text.of(s) } }
+fn list(names: Vec<str>) -> bloodify.json.Value { bloodify.json.Value.List { items: [text(n) for n in names] } }
+fn object(names: [str], values: Vec<bloodify.json.Value>) -> bloodify.json.Value { bloodify.outcome.object(names, values) }
+fn number(n: i64) -> bloodify.json.Value { bloodify.json.Value.Int { digits: "$n" } }
+fn line(v: bloodify.json.Value) -> str { bloodify.json.dump(v, bloodify.json.Layout {}) }
+
+fn is_object(v: bloodify.json.Value) -> bool { v is .Object { .. } }
+fn string(v: bloodify.json.Value, name: str) -> Option<str> {
+    if bloodify.cases.find(v, name) is .Some(x) { if x is .Text { value } { return .Some(bloodify.text.show(value)) } }
+    .None
+}
+
+fn refusal(id: Option<bloodify.json.Value>, r: Refused) -> bloodify.json.Value {
+    let e = object(["code", "message"], [number(r.code), text(r.why)])
+    if !(r.data is .Null) { e = object(["code", "message", "data"], [number(r.code), text(r.why), r.data.clone()]) }
+    // Without an id if it could not be read, as the schema of the protocol has it.
+    if id is .Some(id) { object(["jsonrpc", "id", "error"], [text("2.0"), id.clone(), e]) } else {
+        object(["jsonrpc", "error"], [text("2.0"), e])
+    }
+}
+
+fn server() -> bloodify.json.Value { object(["name", "version"], [text("bloodify"), text(VERSION)]) }
+
+/// The answer to a request. `modern` adds what that version wants in each result.
+fn result(id: bloodify.json.Value, modern: bool, names: Vec<str>, values: Vec<bloodify.json.Value>) -> bloodify.json.Value {
+    let n = names.clone()
+    let v = values.clone()
+    if modern {
+        n.push("resultType"); v.push(text("complete"))
+        n.push("_meta"); v.push(object(["${META}serverInfo"], [server()]))
+    }
+    object(["jsonrpc", "id", "result"], [text("2.0"), id.clone(), object(n, v)])
+}
+
+fn tool_result(id: bloodify.json.Value, modern: bool, answer: str, failed: bool) -> bloodify.json.Value {
+    let block = object(["type", "text"], [text("text"), text(answer)])
+    result(id, modern, ["content", "isError"], [
+        bloodify.json.Value.List { items: [block] }, bloodify.json.Value.Bool { value: failed },
+    ])
+}
+
+fn versions() -> Vec<str> {
+    let out: Vec<str> = [MODERN.clone()]
+    for v in std.text.split(LEGACY, " ") { out.push(v.clone()) }
+    out
+}
+
+/// What to do about one message. `legacy` is whether the client has sent `initialize`.
+pub fn reply(v: bloodify.json.Value, mut legacy: bool) -> Reply {
+    if !is_object(v) {
+        return .Say { value: refusal(.None, Refused { code: -32600, why: "Invalid Request: a message must be one JSON object" }) }
+    }
+    let id: Option<bloodify.json.Value> = .None
+    if bloodify.cases.find(v, "id") is .Some(x) { if x is .Text { .. } || x is .Int { .. } { id = .Some(x.to_owned()) } }
+    let .Some(method) = string(v, "method") else {
+        // The answer to a request, but this server never sends one.
+        if bloodify.cases.find(v, "result") is .Some(_) || bloodify.cases.find(v, "error") is .Some(_) { return .Nothing }
+        return .Say { value: refusal(id, Refused { code: -32600, why: "Invalid Request: 'method' must be text" }) }
+    }
+    if bloodify.cases.find(v, "id") is .None {
+        if method == "notifications/cancelled" && bloodify.cases.find(v, "params") is .Some(p) {
+            if bloodify.cases.find(p, "requestId") is .Some(which) { return .Cancel { key: line(which) } }
+        }
+        return .Nothing
+    }
+    let .Some(id) = id else {
+        return .Say { value: refusal(.None, Refused { code: -32600, why: "Invalid Request: 'id' must be text or a whole number" }) }
+    }
+    try {
+        if (string(v, "jsonrpc") ?? "") != "2.0" { fail Refused { code: -32600, why: "Invalid Request: 'jsonrpc' must be \"2.0\"" } }
+        request(v, id, method, mut legacy)?
+    } catch { Refused { code, why, data } => .Say { value: refusal(.Some(id), Refused { code, why, data }) } }
+}
+
+fn request(v: bloodify.json.Value, id: bloodify.json.Value, method: str, mut legacy: bool) -> Reply fails { Refused } {
+    let none = object([], [])
+    let params = none.clone()
+    if bloodify.cases.find(v, "params") is .Some(p) { params = p.to_owned() }
+    if !is_object(params) { fail Refused { code: -32602, why: "Invalid params: 'params' must be an object" } }
+    let meta = none.clone()
+    if bloodify.cases.find(params, "_meta") is .Some(m) { meta = m.to_owned() }
+    let modern = bloodify.cases.find(meta, "${META}protocolVersion") is .Some(_)
+    if modern {
+        let .Some(wanted) = string(meta, "${META}protocolVersion") else {
+            fail Refused { code: -32602, why: "Invalid params: ${META}protocolVersion must be text" }
+        }
+        if wanted != MODERN {
+            fail Refused {
+                code: -32022, why: "Unsupported protocol version",
+                data: object(["supported", "requested"], [list(versions()), text(wanted)]),
+            }
+        }
+        let able = if bloodify.cases.find(meta, "${META}clientCapabilities") is .Some(c) { is_object(c) } else { false }
+        if !able { fail Refused { code: -32602, why: "Invalid params: ${META}clientCapabilities must be an object" } }
+    }
+    if !modern && method == "initialize" {
+        let .Some(wanted) = string(params, "protocolVersion") else {
+            fail Refused { code: -32602, why: "Invalid params: 'protocolVersion' must be text" }
+        }
+        legacy = true
+        let known = versions()
+        let version = if wanted != MODERN && known.any(|k| k == wanted) { wanted } else { known[1].clone() }
+        return .Say { value: result(id, false, ["protocolVersion", "capabilities", "serverInfo", "instructions"], [
+            text(version), object(["tools"], [none]), server(), text(bloodify.mcp_tools.INSTRUCTIONS),
+        ]) }
+    }
+    if !modern && method == "ping" { return .Say { value: result(id, false, [], []) } }
+    if method != "tools/list" && method != "tools/call" && method != "server/discover" || (legacy && !modern && method == "server/discover") {
+        fail Refused { code: -32601, why: "Method not found: $method" }
+    }
+    if !modern && !legacy {
+        fail Refused { code: -32602, why: "Invalid params: send initialize first, or name the version in _meta as ${META}protocolVersion" }
+    }
+    // How long a client may keep the answer: these change only with the program.
+    let keep: Vec<str> = if modern { ["ttlMs", "cacheScope"] } else { [] }
+    let kept: Vec<bloodify.json.Value> = if modern { [number(3_600_000), text("public")] } else { [] }
+    if method == "server/discover" {
+        keep.push("supportedVersions"); kept.push(list(versions()))
+        keep.push("capabilities"); kept.push(object(["tools"], [none]))
+        keep.push("instructions"); kept.push(text(bloodify.mcp_tools.INSTRUCTIONS))
+        return .Say { value: result(id, modern, keep, kept) }
+    }
+    if method == "tools/list" {
+        if bloodify.cases.find(params, "cursor") is .Some(_) { fail Refused { code: -32602, why: "Invalid params: unknown cursor" } }
+        keep.push("tools"); kept.push(bloodify.json.Value.List { items: bloodify.mcp_tools.all() })
+        return .Say { value: result(id, modern, keep, kept) }
+    }
+    let .Some(name) = string(params, "name") else { fail Refused { code: -32602, why: "Invalid params: 'name' must be text" } }
+    let tools = bloodify.mcp_tools.all()
+    let .Some(at) = tools.find_index(|t| (string(t, "name") ?? "") == name) else {
+        fail Refused { code: -32602, why: "Unknown tool: $name" }
+    }
+    if bloodify.cases.find(params, "arguments") is .Some(a) {
+        if !is_object(a) { fail Refused { code: -32602, why: "Invalid params: 'arguments' must be an object" } }
+    }
+    let schema = none
+    if bloodify.cases.find(tools[at], "inputSchema") is .Some(s) { schema = s.to_owned() }
+    // The protocol wants these as results, so that the model sees them and can correct itself.
+    let c = try { bloodify.mcp_tools.command(name, schema, params)? } catch {
+        bloodify.mcp_tools.Unusable { why } => return .Say { value: tool_result(id, modern, "Wrong arguments: $why", true) },
+    }
+    .Run { call: Call { id: id.clone(), key: line(id), tool: name, argv: c.argv.clone(), folder: c.folder.clone(), modern } }
+}
+
+/// The start and the end of what a program wrote; the middle is dropped once it is too long.
+pub struct Kept { bytes: std.bytes.Bytes, lost: u64 }
+
+pub fn shorten(mut k: Kept, most: u64) {
+    let n = k.bytes.len()
+    if n <= most { return }
+    let half = MAX_OUTPUT / 2
+    let all = k.bytes.view_of()
+    let short = std.bytes.Bytes.new()
+    short.push_bytes(all[0..half])
+    short.push_bytes(all[n - half..n])
+    k.bytes = short
+    k.lost += n - 2 * half
+}
+
+pub fn shown(name: str, k: Kept) -> str {
+    let all = k.bytes.view_of()
+    if all.len() == 0 { return "" }
+    if k.lost == 0 { return "\n--- $name ---\n${std.text.from_utf8_lossy(all)}" }
+    let half = MAX_OUTPUT / 2
+    let start = std.text.from_utf8_lossy(all[0..half])
+    "\n--- $name, cut: ${k.lost} bytes in the middle are left out ---\n$start\n[... ${k.lost} bytes left out ...]\n${std.text.from_utf8_lossy(all[half..all.len()])}"
+}
+
+fn has_line(s: str, start: str) -> bool { s.starts_with(start) || s.contains("\n$start") }
+
+/// Whether the tool could not do its work. `check` and `report` also end with 1 if they worked and the port differs. That
+/// is the answer the agent asked for, and a client may hide or retry an error, so it is not one.
+pub fn failed(tool: str, code: i64, out: str, err: str) -> bool {
+    if code != 1 || (tool != "check" && tool != "report") { return code != 0 }
+    has_line(err, "bloodify: ") || has_line(out, "CHECK FAILED: ") || has_line(out, "NOTHING WAS COMPARED")
+}
+
+fn is_open(open: std.sync.Mutex<Vec<str>>, key: str) -> bool { open.with { mut o => o.any(|k| k == key) } }
+
+/// Runs one call. Nothing if it was cancelled.
+fn run(c: Call, open: std.sync.Mutex<Vec<str>>) -> Option<bloodify.json.Value>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, bloodify.posix.Libc } fails { std.sys.IoError } {
+    let is_folder = try { std.sys.Fs.stat(std.sys.Fs.resolve(c.folder)?)?.kind is .Dir } catch { _ => false }
+    if !is_folder { return .Some(tool_result(c.id, c.modern, "Wrong arguments: there is no folder ${c.folder}", true)) }
+    let words: Vec<str> = [std.sys.Process.self_path()?]
+    for a in c.argv { words.push(a.clone()) }
+    let cmd = std.sys.argv_command(words)
+    cmd.cwd = c.folder.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+    let pid = child.pid()
+    let out = Kept { bytes: std.bytes.Bytes.new(), lost: 0 }
+    let err = Kept { bytes: std.bytes.Bytes.new(), lost: 0 }
+    let out_open = true
+    let err_open = true
+    let ended: Option<std.sys.Exit> = .None
+    let deadline: Option<u64> = .None
+    loop {
+        let before = out.bytes.len() + err.bytes.len()
+        if out_open {
+            out_open = try { child.read_stdout_within(mut out.bytes, 50 * MS)? > 0 } catch {
+                std.sys.IoError { kind, .. } => kind is .TimedOut,
+            }
+        }
+        if err_open {
+            err_open = try { child.read_stderr_within(mut err.bytes, if out_open { 0 } else { 50 * MS })? > 0 } catch {
+                std.sys.IoError { kind, .. } => kind is .TimedOut,
+            }
+        }
+        // Something that the program left behind can keep a stream open, so this does not wait for the end of both.
+        if ended is .Some(_) && out.bytes.len() + err.bytes.len() == before { break }
+        shorten(mut out, 4 * MAX_OUTPUT)
+        shorten(mut err, 4 * MAX_OUTPUT)
+        if ended is .None { ended = child.wait_within(if out_open || err_open { 0 } else { 50 * MS }) ?? .None }
+        if deadline is .Some(end) {
+            if std.sys.Clock.now() > end { break }
+        } else if !is_open(open, c.key) {
+            bloodify.posix.tell_group(pid, .Term)
+            deadline = .Some(std.sys.Clock.now() + GRACE)
+        }
+    }
+    bloodify.posix.kill_group(pid)
+    if ended is .None { ended = child.wait_within(5_000 * MS) ?? .None }
+    child.abort()
+    if deadline is .Some(_) { return .None }
+    shorten(mut out, MAX_OUTPUT)
+    shorten(mut err, MAX_OUTPUT)
+    let code: i64 = match ended ?? .Unknown { .Code { code } => code.to_i64(), .Signal { number } => 128 + number.to_i64(), .Unknown => 1 }
+    let (o, e) = (shown("stdout", out), shown("stderr", err))
+    .Some(tool_result(c.id, c.modern, "exit code $code$o$e", failed(c.tool, code, o, e)))
+}
+
+/// The client may have left already; then stdin ends too.
+fn say(v: bloodify.json.Value) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line(v)}\n") ?? () }
+
+/// `open` holds the calls that wait or run and were not cancelled. It is also the lock for stdout.
+fn work(calls: std.sync.Channel<Call>, open: std.sync.Mutex<Vec<str>>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, bloodify.posix.Libc } {
+    while (try calls.recv()) is .Ok(c) {
+        if !is_open(open, c.key) { continue }
+        let answer = try { run(c, open)? } catch {
+            std.sys.IoError { kind, .. } => .Some(tool_result(c.id, c.modern, "cannot start bloodify: ${kind.message()}", true)),
+        }
+        open.with { mut o =>
+            if o.find_index(|k| k == c.key) is .Some(i) {
+                let _ = try o.remove(i)
+                if answer is .Some(a) { say(a) }
+            }
+        }
+    }
+}
+
+/// Ends the running call, forgets the waiting ones, and lets `work` return.
+fn stop(calls: std.sync.Channel<Call>, open: std.sync.Mutex<Vec<str>>) {
+    open.with { mut o => o.clear() }
+    calls.close()
+}
+
+fn read(calls: std.sync.Channel<Call>, open: std.sync.Mutex<Vec<str>>) needs { std.sys.Stdio } {
+    let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 40 })  // it cannot go on after a line over its own limit
+    let legacy = false
+    loop {
+        let .Some(bytes) = lines.next_line_bytes() ?? .None else { break }
+        if bytes.len() > MAX_LINE {
+            let why = "Invalid Request: a message can have at most $MAX_LINE bytes"
+            open.with { mut o => say(refusal(.None, Refused { code: -32600, why })) }
+            continue
+        }
+        let todo: Reply = try {
+            reply(bloodify.json.parse(bloodify.text.of(std.text.from_utf8_slice(bytes.view_of())?))?, mut legacy)
+        } catch {
+            bloodify.json.Bad { why } => .Say { value: refusal(.None, Refused { code: -32700, why: "Parse error: $why" }) },
+            std.Malformed { .. } => .Say { value: refusal(.None, Refused { code: -32700, why: "Parse error: not UTF-8" }) },
+        }
+        match todo {
+            .Nothing => (),
+            .Say { value } => open.with { mut o => say(value) },
+            .Cancel { key } => open.with { mut o => o.retain(|k| k != key) },
+            .Run { call } => {
+                open.with { mut o => o.push(call.key.clone()) }
+                let _ = calls.send(call)
+            },
+        }
+    }
+    stop(calls, open)
+}
+
+pub fn serve() needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, bloodify.posix.Libc, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    let signals = std.sys.Signals.open(if bloodify.posix.is_ignored(.Int) { [.Term] } else { [.Int, .Term] })?
+    let calls = std.sync.Channel.unbounded<Call>()
+    let open = std.sync.Mutex.new<Vec<str>>([])
+    scope {
+        let reader = fork { read(calls, open) }
+        let worker = fork { work(calls, open); std.os.exit(0) }  // the others may still wait for input or a signal
+        let _ = std.sys.Signals.wait(signals, .None) ?? .None
+        stop(calls, open)
+        worker.join_ok()
+        reader.join_ok()
+    }
+    calls.release()
+    let _ = open.into_inner()
+    signals.close()?
+}

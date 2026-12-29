@@ -56,6 +56,7 @@ pub fn is_ignored(s: std.sys.Signal) -> bool needs { Libc } {
 pub fn kill_group(pid: u32) needs { Libc } { let _ = Libc.kill(-pid.to_i32(), 9) }
 
 pub fn tell(pid: u32, s: std.sys.Signal) needs { Libc } { let _ = Libc.kill(pid.to_i32(), s.number()) }
+pub fn tell_group(pid: u32, s: std.sys.Signal) needs { Libc } { let _ = Libc.kill(-pid.to_i32(), s.number()) }
 
 /// Ends this process the way a program ended by `signal` ends.
 pub fn die_by(signal: u8) needs { Libc, std.sys.Process } { let _ = Libc.kill(std.sys.Process.pid().to_i32(), signal.to_i32()) }

@@ -1,0 +1,118 @@
+namespace bloodify.mcp_tools
+
+// The tools of `bloodify mcp` as clients see them, and what a call of one runs. The schemas below are sent to the client
+// as they are and also check what comes back, so the two cannot differ.
+
+/// Why the arguments of a call cannot be used. The model that sent them reads this.
+pub struct Unusable { why: str }
+
+/// The command line of a call, without the program itself, and the folder to run it in.
+pub struct Command { argv: Vec<str>, folder: str }
+
+/// What a server can tell an agent that has no plugin.
+pub const INSTRUCTIONS: str = r#"Bloodify helps to port a command-line app to the Blood language and checks the port against the original. Order of work: setup once; read the source of the app; record many real cases, before writing any Blood; write the Blood package in the folder port of the project; build it with the tool blood; check; fix the port, never the recorded cases; report. Blood is young, so do not rely on memory: the tool blood with ["guide","list"], ["guide","language"], ["guide","std"] or ["guide","traps"] explains it. The full workflow for agents is in https://github.com/ShreyasBhatarai/bloodify-anything/blob/main/skills/bloodify/SKILL.md"#
+
+/// Every field is also the name of the option it becomes, except project, folder and args.
+const TOOLS: str = r#"[
+{"name": "setup", "title": "Set up Blood",
+ "description": "Makes the Blood compiler usable on this computer. Needed once. The first time it downloads the compiler, and on some computers a Docker image, which can take several minutes. If your client stops the call before it ends, call it again: the download of the compiler continues where it stopped. Or ask the user to run `bloodify setup` in a terminal. If it fails, show the user its message; it says what to do.",
+ "inputSchema": {"type": "object", "additionalProperties": false, "required": ["project"], "properties": {
+  "project": {"type": "string", "description": "Absolute path of the project folder, which must exist."}}}},
+{"name": "blood", "title": "Run the Blood compiler",
+ "description": "Runs the Blood compiler with the given arguments, for example [\"check\"], [\"test\"], [\"build\", \"-o\", \"out\"] or [\"guide\", \"language\"]. `test` and `run` execute the code of the package. Calls run one after another, without input.",
+ "inputSchema": {"type": "object", "additionalProperties": false, "required": ["project", "args"], "properties": {
+  "project": {"type": "string", "description": "Absolute path of the project folder, which must exist."},
+  "folder": {"type": "string", "description": "Folder of the Blood package inside the project, usually port. Without it the compiler runs in the project folder."},
+  "args": {"type": "array", "items": {"type": "string"}, "description": "The arguments, one item each. No shell reads them."}}}},
+{"name": "record", "title": "Record what the original does",
+ "description": "Runs the original app on this computer and stores its output, exit code and files as cases in .bloodify. IMPORTANT: this does something real. If the app deletes or overwrites data outside its own folder, sends messages, takes payments, or calls a live service or database, do not record until the user agrees to a safe setup, such as a dry-run option or a test account. Each case runs in an empty temporary folder that holds only the files given with `file`, so an unexpected \"no such file\" in the answer means a missing `file`. Record every command and option, every error path, empty input and unusual values.",
+ "inputSchema": {"type": "object", "additionalProperties": false, "required": ["project"], "properties": {
+  "project": {"type": "string", "description": "Absolute path of the project folder, which must exist."},
+  "original": {"type": "string", "description": "Command that starts the original, such as python3 app.py. Needed the first time; it cannot change after the first case. It must name a script or program by its path."},
+  "case": {"type": "string", "description": "Arguments of one case, written as in a shell, such as summary 'my data.txt'. They are split, but no shell runs them."},
+  "stdin": {"type": "string", "description": "Path of a file that the case gets as its input."},
+  "file": {"type": "array", "items": {"type": "string"}, "description": "Paths of files that the case needs, relative to the project."},
+  "inputs": {"type": "string", "description": "Path of a file with many cases, one JSON object in each line: {\"args\":[\"summary\",\"a.txt\"],\"stdin\":\"\",\"files\":{\"a.txt\":\"text\"}}"}}}},
+{"name": "check", "title": "Compare the port with the original",
+ "description": "Runs the original app and the port on this computer with all recorded cases, then with varied inputs, and shows every difference. IMPORTANT: this does something real, many times, with inputs that nobody chose. If the app deletes or overwrites data outside its own folder, sends messages, takes payments, or calls a live service or database, do not check until the user agrees to a safe setup, such as a dry-run option or a test account. Exit code 1 with a summary means that differences were found. Fix the port for each one; never edit or delete a recorded case. The recorded cases always run to the end, however long that takes, and `seconds` is only the time for varied inputs. If your client stops the call, the result of the last complete check stays; use fewer seconds, or ask the user to run `bloodify check` in a terminal. Finish with a longer check and a new seed.",
+ "inputSchema": {"type": "object", "additionalProperties": false, "required": ["project"], "properties": {
+  "project": {"type": "string", "description": "Absolute path of the project folder, which must exist."},
+  "port": {"type": "string", "description": "Path of the built port, such as port/out. Needed the first time."},
+  "seconds": {"type": "integer", "minimum": 0, "maximum": 3600, "default": 10, "description": "Seconds for varied inputs. Many clients stop a call after about 60 seconds in total."},
+  "seed": {"type": "integer", "minimum": 0, "maximum": 1000000000, "description": "The same seed varies the inputs in the same way. Without it a new one is chosen and shown."}}}},
+{"name": "report", "title": "Write the report",
+ "description": "Writes .bloodify/REPORT.md about the last check and returns it. Exit code 1 means that the last check found differences, or that the port or the cases changed since: then check again first. Tell the user how many cases matched and every known gap. Say \"matched on N cases\", never that the two are identical.",
+ "inputSchema": {"type": "object", "additionalProperties": false, "required": ["project"], "properties": {
+  "project": {"type": "string", "description": "Absolute path of the project folder, which must exist."}}}}
+]"#
+
+pub fn all() -> Vec<bloodify.json.Value> {
+    let parsed = try { bloodify.json.parse(bloodify.text.of(TOOLS))? } catch { _ => return [] }  // a test reads them
+    if parsed is .List { items } { items.clone() } else { [] }
+}
+
+fn plain(name: str, v: bloodify.json.Value) -> str fails { Unusable } {
+    let .Text { value } = v else { fail Unusable { why: "'$name' must be text" } }
+    if value.any(|c| c == 0 || bloodify.text.is_surrogate(c)) {
+        fail Unusable { why: "'$name' holds a zero byte or half of a character, which cannot be passed to a program" }
+    }
+    bloodify.text.show(value)
+}
+
+/// The value of one field as words of a command line.
+fn words(name: str, about: bloodify.json.Value, given: bloodify.json.Value, all: bloodify.json.Value) -> Vec<str>
+    fails { Unusable } {
+    let kind = bloodify.text.show(bloodify.cases.text_field(about, "type") ?? [])
+    if kind == "string" { return [plain(name, given)?] }
+    if kind == "array" {
+        let .List { items } = given else { fail Unusable { why: "'$name' must be a list of texts" } }
+        let out: Vec<str> = []
+        for item in items { out.push(plain(name, item)?) }
+        return out
+    }
+    let least = bloodify.cases.int_field(about, "minimum") ?? 0
+    let most = bloodify.cases.int_field(about, "maximum") ?? 0
+    let n = bloodify.cases.int_field(all, name) ?? least - 1
+    if n < least || n > most { fail Unusable { why: "'$name' must be a whole number from $least to $most" } }
+    ["$n"]
+}
+
+/// Checks the arguments of a call against the schema of its tool.
+pub fn command(name: str, schema: bloodify.json.Value, given: bloodify.json.Value) -> Command fails { Unusable } {
+    let known = bloodify.cases.members_field(schema, "properties") ?? []
+    let needed = bloodify.cases.list_field(schema, "required") ?? []
+    for m in bloodify.cases.members_field(given, "arguments") ?? [] {
+        if !known.any(|k| k.key == m.key) {
+            let names = ["'${bloodify.text.show(k.key)}'" for k in known]
+            fail Unusable { why: "unknown field ${bloodify.text.repr(m.key)}; $name knows ${std.text.join(names, ", ")}" }
+        }
+    }
+    let .Some(values) = bloodify.cases.find(given, "arguments") else { fail Unusable { why: "'project' is missing" } }
+    let out = Command { argv: [name.clone()], folder: "" }
+    let inside = ""
+    for k in known {
+        let field = bloodify.text.show(k.key)
+        let found = bloodify.cases.find(values, field)
+        if found is .None {
+            if needed.any(|n| if n is .Text { value } { value == k.key } else { false }) { fail Unusable { why: "'$field' is missing" } }
+            if bloodify.cases.find(k.value, "default") is .Some(_) {
+                out.argv.push("--$field=${bloodify.cases.int_field(k.value, "default") ?? 0}")
+            }
+            continue
+        }
+        let .Some(value) = found else { continue }
+        let texts = words(field, k.value, value, values)?
+        match field {
+            "project" => {
+                if !texts[0].starts_with("/") { fail Unusable { why: "'project' must be an absolute path" } }
+                out.folder = texts[0].clone()
+            },
+            "folder" => { inside = texts[0].clone() },
+            "args" => { out.argv.push("--"); for t in texts { out.argv.push(t.clone()) } },
+            // In one word, so that a value that starts with "-" is not taken for an option.
+            _ => { for t in texts { out.argv.push("--$field=$t") } },
+        }
+    }
+    if inside.len() > 0 { out.folder = "${out.folder}/$inside" }
+    out
+}

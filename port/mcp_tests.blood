@@ -1,0 +1,76 @@
+namespace bloodify.mcp
+
+fn told(message: str, mut legacy: bool) -> str {
+    let v = try { bloodify.json.parse(bloodify.text.of(message))? } catch { _ => return "not JSON" }
+    match reply(v, mut legacy) {
+        .Nothing => "nothing",
+        .Say { value } => line(value),
+        .Run { call } => "run in ${call.folder}: ${std.text.join(call.argv, " ")}",
+        .Cancel { key } => "cancel $key",
+    }
+}
+
+fn called(tool: str, arguments: str) -> str {
+    let legacy = true
+    told("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$arguments}}", mut legacy)
+}
+
+test "the schemas are valid JSON and every field has a known type" {
+    let tools = bloodify.mcp_tools.all()
+    assert tools.len() == 5
+    for t in tools {
+        let schema = bloodify.cases.field(t, "inputSchema")?
+        for m in bloodify.cases.members_field(schema, "properties")? {
+            let kind = bloodify.text.show(bloodify.cases.text_field(m.value, "type")?)
+            assert kind == "string" || kind == "array" || kind == "integer"
+        }
+    }
+}
+
+test "initialize comes before tools, and names a version that both know" {
+    let legacy = false
+    assert told(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, mut legacy).contains("-32602")
+    assert told(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#, mut legacy)
+        .contains(r#""protocolVersion": "2025-06-18""#)
+    assert legacy
+    assert told(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1"}}"#, mut legacy)
+        .contains(r#""protocolVersion": "2025-11-25""#)
+}
+
+test "notifications get no answer, and cancelling keeps the kind of the id" {
+    let legacy = true
+    assert told(r#"{"jsonrpc":"2.0","method":"tools/list"}"#, mut legacy) == "nothing"
+    let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"#
+    assert told("${cancel}5}}", mut legacy) == "cancel 5" && told("$cancel\"5\"}}", mut legacy) == "cancel \"5\""
+}
+
+test "arguments become one word each" {
+    assert called("record", r#"{"project":"/p","case":"-a 'b c'","file":["x y","--z"]}"#)
+        == "run in /p: record --case=-a 'b c' --file=x y --file=--z"
+    assert called("check", r#"{"project":"/p"}"#) == "run in /p: check --seconds=10"
+    assert called("blood", r#"{"project":"/p","folder":"port","args":["build","-o","out"]}"#) == "run in /p/port: blood -- build -o out"
+}
+
+test "wrong arguments are a result that the model can read" {
+    for bad in [r#"{}"#, r#"{"project":"p"}"#, r#"{"project":"/p","x":1}"#, r#"{"project":"/p","seconds":3601}"#, r#"{"project":"/p","port":"a\u0000"}"#] {
+        let answer = called("check", bad)
+        assert answer.contains("Wrong arguments: ") && answer.contains(r#""isError": true"#)
+    }
+}
+
+test "long output keeps its start and its end" {
+    let k = Kept { bytes: std.bytes.Bytes.new(), lost: 0 }
+    k.bytes.push_bytes(std.bytes.of_str("start${std.text.repeat("x", 200_000)}"))
+    shorten(mut k, MAX_OUTPUT * 4)
+    k.bytes.push_bytes(std.bytes.of_str("${std.text.repeat("y", 50_000)}end"))
+    shorten(mut k, MAX_OUTPUT)
+    assert k.bytes.len() == MAX_OUTPUT && k.lost == 250_008 - MAX_OUTPUT
+    let out = shown("stdout", k)
+    assert out.contains("\nstart") && out.ends_with("yend") && out.contains("${k.lost} bytes left out")
+}
+
+test "a difference is a result, a check that broke is an error" {
+    assert !failed("check", 0, "", "") && !failed("check", 1, "\n--- stdout ---\n1 of 2 inputs gave a different result", "")
+    assert failed("check", 1, "\n--- stdout ---\nCHECK FAILED: it broke", "") && failed("check", 1, "", "\n--- stderr ---\nbloodify: no")
+    assert failed("check", 2, "", "") && failed("record", 1, "", "") && failed("blood", 1, "", "")
+}

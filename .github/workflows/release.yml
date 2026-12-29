@@ -18,11 +18,20 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      # Without clang here, Blood is set up in Docker. A program built directly on this new Linux would not start on older ones.
+      - run: sudo find /usr/bin /usr/local/bin -name clang -delete
+        if: runner.os == 'Linux'
       - run: bin/bloodify setup
       - run: sh port/build.sh
       - name: Try it
         working-directory: examples/stock
         run: ../../port/out/bloodify-* record --original "python3 stock.py" --inputs cases.jsonl
+      - name: Start it on older systems, and in the container that compiled ports run in
+        if: runner.os == 'Linux'
+        run: |
+          for image in ubuntu:22.04 debian:12 debian:trixie-slim; do
+            echo "$image"; docker run --rm -v "$PWD/port/out:/out:ro" "$image" sh -c '/out/bloodify-* --help'
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: program-${{ matrix.os }}

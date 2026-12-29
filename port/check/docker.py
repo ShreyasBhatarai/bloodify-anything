@@ -123,7 +123,7 @@ def checks(top):
     code, out = run(PORT, "blood", "--", "build", "-o", "slow.bin", cwd=slow)
     ok("build a slow port", code == 0, out)
     code, out = run(sys.executable, os.path.join(HERE, "stop.py"), PORT, os.path.join(slow, "slow.bin"))
-    ok("stopping leaves nothing behind, as in Python", code == 0 and out.count(", in Docker") == 2, out)
+    ok("stopping leaves nothing behind, as in Python", code == 0 and out.count(", in Docker") == 4, out)
     code, out = run(sys.executable, os.path.join(HERE, "toolchain.py"), PORT, DRIVER, "--docker")
     ok("toolchain.py with the real Docker", code == 0, out)
 

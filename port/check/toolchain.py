@@ -152,6 +152,9 @@ def failures(top):
                 seen.append((command(program, cache, args, folder, bin), tree(cache)))
                 for x in (bin, cache, folder):
                     shutil.rmtree(x)
+            (code, out, *rest), left = seen[1]
+            # Only the port gives this container a name, to remove it after a signal.
+            seen[1] = (code, re.sub(r"<--name> <bloodify-[0-9a-f]{32}> ", "", out), *rest), left
             same("%s: %s" % (name, " ".join(args)), *seen)
 
 

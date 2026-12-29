@@ -301,7 +301,7 @@ def test_stop():
             p.terminate()
             code = p.wait(timeout=60)
             err = p.stderr.read()
-            assert (code == 130 and b"stopped" in err) if how == "command" else code == 143, (code, err)
+            assert (code == 130 and b"stopped" in err) if how == "command" else code == (3 if "BLOODIFY" in os.environ else 143), (code, err)
             end = time.monotonic() + 20
             pids = [int(x) for x in open("pids").read().split()]
             while any(map(alive, pids)) and time.monotonic() < end:

@@ -18,7 +18,7 @@ pub enum Broken {
 
 /// One worker process that runs one program, `jobs` cases at a time. `time`: its answers say how long each took.
 pub struct Side {
-    priv name: str, priv process: std.sys.IoChild, priv jobs: u64, priv started: bool, priv ended: bool, priv first: str,
+    priv name: str, priv process: std.sys.IoChild, priv jobs: u64, priv started: bool, priv ended: Option<std.sys.Exit>, priv first: str,
     /// The name of its container, if it runs in one: a name of our own, to be able to remove exactly this one.
     priv container: str, priv out: std.bytes.Bytes, priv said: std.bytes.Bytes,
 }
@@ -52,7 +52,7 @@ pub fn Side.new(name: str, start: Start, jobs: u64, time: bool) -> Side needs { 
     }
     let cmd = bloodify.json.dump(bloodify.cases.args_value(start.cmd), bloodify.json.Layout {})
     Side {
-        name: name.clone(), process, jobs, started: false, ended: false,
+        name: name.clone(), process, jobs, started: false, ended: .None,
         first: "{\"cmd\": $cmd, \"timeout\": ${bloodify.kind.TIMEOUT}, \"jobs\": $jobs${if time { ", \"time\": true" } else { "" }}}\n",
         container, out: std.bytes.Bytes.new(), said: std.bytes.Bytes.new(),
     }
@@ -67,34 +67,49 @@ fn listen(mut s: Side, pause: u64) -> bool {
     open
 }
 
+/// The exit code of a worker that got a signal. It differs from the 130 and 143 of the docker client.
+pub const TOLD_TO_STOP: u8 = 3
+
+/// Removes a container. `coming`: the docker client was stopped, perhaps while Docker was still creating the container.
+/// Docker then goes on, and the container would stay for ever, so this waits a while for it.
+pub fn remove(container: str, coming: bool) needs { std.sys.Process, std.sys.Clock } {
+    let end = std.sys.Clock.now() + (if coming { 10 * SECOND } else { 0 })
+    loop {
+        let cmd = std.sys.argv_command(["docker", "rm", "-f", container.clone()])
+        cmd.stdout = .Capture
+        // It prints the name of what it removed. Its exit code is 0 even if there was nothing.
+        let removed = try { std.sys.Process.run_status(cmd)?.stdout.len() > 0 } catch { std.sys.IoError { .. } => return }
+        if removed || std.sys.Clock.now() >= end { return }
+        std.time.sleep(std.time.millis(200))
+    }
+}
+
 /// Ends the worker now, even if it hangs, and its container.
-fn stop(mut s: Side) needs { std.sys.Process, bloodify.posix.Libc } {
-    if !s.ended {
+fn stop(mut s: Side) needs { std.sys.Process, std.sys.Clock, bloodify.posix.Libc } {
+    if s.ended is .None {
         bloodify.posix.tell(s.process.pid(), .Term)
-        let left = s.process.wait_within(3 * SECOND) ?? .None
-        s.ended = left is .Some(_)
+        s.ended = s.process.wait_within(3 * SECOND) ?? .None
     }
     if s.container.len() > 0 {
-        let remove = std.sys.argv_command(["docker", "rm", "-f", s.container.clone()])
-        try { let _ = std.sys.Process.run_status(remove)? } catch { std.sys.IoError { .. } => {} }
+        let coming = match s.ended { .Some(e) => e is .Signal { .. } || e is .Code { code: 130 } || e is .Code { code: 143 }, .None => false }
+        remove(s.container, coming && !s.started)
     }
 }
 
 /// Lets an idle worker end by itself.
-fn finish(mut s: Side) needs { std.sys.Process, bloodify.posix.Libc } {
+fn finish(mut s: Side) needs { std.sys.Process, std.sys.Clock, bloodify.posix.Libc } {
     s.process.close_stdin()
-    let left = s.process.wait_within(5 * SECOND) ?? .None
-    s.ended = left is .Some(_)
-    if !s.ended { stop(mut s) }
+    s.ended = s.process.wait_within(5 * SECOND) ?? .None
+    if s.ended is .None { stop(mut s) }
 }
 
-pub fn Side.close(move s: Side, now: bool) needs { std.sys.Process, bloodify.posix.Libc } {
+pub fn Side.close(move s: Side, now: bool) needs { std.sys.Process, std.sys.Clock, bloodify.posix.Libc } {
     if now { stop(mut s) } else { finish(mut s) }
     s.process.abort()
 }
 
 /// The error with the last words of the worker. `hung`: it was too slow.
-fn broken(mut s: Side, hung: bool) -> Broken needs { std.sys.Process, bloodify.posix.Libc } {
+fn broken(mut s: Side, hung: bool) -> Broken needs { std.sys.Process, std.sys.Clock, bloodify.posix.Libc } {
     if hung { stop(mut s) } else { finish(mut s) }
     while (s.process.read_stderr_within(mut s.said, 100 * MS) ?? 0) > 0 {}
     let text = bloodify.text.strip(bloodify.text.of(std.text.from_utf8_lossy(s.said.view_of())))
@@ -193,7 +208,7 @@ pub struct Both { original: bloodify.cases.Answer, port: bloodify.cases.Answer }
 pub struct Pair { priv original: Side, priv port: Side }
 
 pub fn Pair.new(original: Start, port: Start, jobs: u64, time: bool) -> Pair
-    needs { std.sys.Process, std.sys.Random, bloodify.posix.Libc } fails { Broken } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, bloodify.posix.Libc } fails { Broken } {
     let first = Side.new("original", original, jobs, time)?
     let second = try { Side.new("port", port, jobs, time)? } catch { e => { first.close(false); fail e } }
     Pair { original: first, port: second }
@@ -227,7 +242,7 @@ pub fn Pair.time(mut p: Pair, case: bloodify.cases.Case, signals: std.sys.Signal
     (a[0].seconds, b[0].seconds)
 }
 
-pub fn Pair.close(move p: Pair, now: bool) needs { std.sys.Process, bloodify.posix.Libc } {
+pub fn Pair.close(move p: Pair, now: bool) needs { std.sys.Process, std.sys.Clock, bloodify.posix.Libc } {
     p.original.close(now)
     p.port.close(now)
 }

@@ -323,10 +323,41 @@ fn project_of(cwd: str) -> str needs { std.sys.Fs } {
 }
 
 /// Runs the compiler with this program's own streams and returns its exit code.
-pub fn blood(args: Vec<Vec<u32>>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodify.release.Problem } {
+/// Runs `docker run` in the foreground. After a signal no container stays behind, even if Docker was still creating it.
+fn in_named(container: str, words: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock, bloodify.posix.Libc } fails { bloodify.release.Problem } {
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    try {
+        let signals = std.sys.Signals.open(if bloodify.posix.is_ignored(.Int) { [.Term] } else { [.Int, .Term] })?
+        let begin = std.sys.Clock.now()
+        let child = try { std.sys.spawn_io(std.sys.argv_command(words), options)? } catch { e => { signals.close() ?? (); fail e } }
+        let told: Option<(std.sys.Signal, u64)> = .None
+        let ended: Option<std.sys.Exit> = .None
+        while ended is .None {
+            ended = try { child.wait_within(50_000_000)? } catch { _ => .Some(.Unknown) }
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(s) {
+                if told is .None { told = .Some((s, std.sys.Clock.now())) }
+                bloodify.posix.tell(child.pid(), s)
+            }
+        }
+        child.abort()
+        signals.close()?
+        if told is .Some((s, at)) {
+            // Creating a container takes a few seconds at most, so a later signal met one that runs.
+            bloodify.side.remove(container, at - begin < 10_000_000_000)
+            bloodify.posix.default_signal(s)
+            bloodify.posix.die_by(s.number().to_u8())
+        }
+        match ended ?? .Unknown { .Code { code } => code, .Signal { number } => (256 - number.to_u32()).to_u8(), .Unknown => 1 }
+    } catch { std.sys.IoError { kind, path } => fail bloodify.release.from_io(std.sys.IoError { kind, path }) }
+}
+
+pub fn blood(args: Vec<Vec<u32>>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.sys.Clock, bloodify.posix.Libc } fails { bloodify.release.Problem } {
     let s = ready()?
     let cwd = try { std.sys.Fs.resolve(".")? } catch { e => fail bloodify.release.from_io(e) }
     let words: Vec<str> = ["${s.blood}/blood"]
+    let container = ""
     if !s.native {
         let project = project_of(cwd)
         let is_download = args.len() > 1 && args[0] == bloodify.text.of("pkg") && DOWNLOADS[0..4].any(|d| d == bloodify.text.show(args[1]))
@@ -340,9 +371,16 @@ pub fn blood(args: Vec<Vec<u32>>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         options.append_move(mount(packages, "/packages", is_download))
         options.append_move(["-e", "BLOOD_PKG_CACHE=/packages"])
         if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { options.push("-t") }
+        let random = try { std.sys.Random.bytes(16)? } catch { e => fail bloodify.release.Problem { why: e.message() } }
+        container = "bloodify-${std.enc.hex_str(random)}"
+        options.append_move(["--name", container.clone()])
         words = ["docker"]
         words.append_move(run_args(s, options, if is_download { "bridge" } else { "none" }))
         words.push("blood")
+    }
+    if container.len() > 0 && !args.any(|a| a.any(|c| bloodify.text.is_surrogate(c))) {
+        for a in args { words.push(bloodify.text.show(a)) }
+        return in_named(container, words)?
     }
     let argv = [std.bytes.Bytes.from_vec(std.bytes.of_str(w)) for w in words]
     for a in args { argv.push(bloodify.text.encode(a) ?? fail bloodify.release.Problem { why: "an argument is not UTF-8" }) }

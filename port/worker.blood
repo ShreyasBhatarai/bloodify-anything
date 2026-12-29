@@ -224,7 +224,8 @@ pub fn serve() needs {
                 loop {
                     // The last task that works ends the process, so this ends only with a signal.
                     if (std.sys.Signals.wait(signals, .None) ?? .None) is .Some(s) {
-                        leave(if s is .Term { 143 } else { 130 }, "", home, running)
+                        let _ = s
+                        leave(bloodify.side.TOLD_TO_STOP, "", home, running)
                         break
                     }
                 }

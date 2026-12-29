@@ -116,7 +116,8 @@ def stopped(argv, number, odd):
     time.sleep(0.2)
     left = processes("sleep 4321"), len(os.listdir(folder))  # another run at the same time would be counted too
     subprocess.run(["rm", "-rf", folder])
-    return {"ran": running, "exit": code, "left": left}
+    # The port has a code of its own, see TOLD_TO_STOP in side.blood.
+    return {"ran": running, "stopped": code == (128 + number if argv == SIDES["python"] else 3), "left": left}
 
 
 good = total = 0

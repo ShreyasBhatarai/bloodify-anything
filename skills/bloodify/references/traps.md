@@ -187,6 +187,8 @@ test "escapes" {
   not set, as in most containers, and raises `UnicodeDecodeError` when it is `en_US.UTF-8`, as on a Mac. An original that
   was recorded on a Mac shows only the error. Decide which one the port must follow, and note it.
 - **stdout and stderr.** Check which one each message uses, and whether some output appears before the error.
+- **Output of programs that the port starts.** `std.sys.argv_command` drops the stdout of the program without a word.
+  Set `cmd.stdout = .Capture` before `std.sys.Process.run_status(cmd)` to read it.
 - **The last newline.** `print` and `console.log` add one. `write_out` does not.
 
 ## Time, randomness and the machine

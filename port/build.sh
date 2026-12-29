@@ -24,10 +24,10 @@ mkdir -p "$here/out"
 # A command in the container, or on this computer if Blood runs here directly. The copy of the sources is its folder.
 blood() {
     if [ "$(value mode)" = native ]; then (cd "$work" && PATH="$(value blood):$PATH" sh -c "$1"); return; fi
-    loader=$(value loader)
+    loader=$(value loader) user=$(value user)  # the user is only set where the files would belong to root
     docker run --rm -i --init --network none --memory 3g --platform "linux/$(value arch)" -e HOME=/tmp \
         -e PATH=/opt/blood:/usr/local/bin:/usr/bin:/bin --mount "type=bind,source=$(value blood),target=/opt/blood,readonly" \
-        ${loader:+--mount "type=bind,source=$loader,target=$(value loader_target),readonly"} \
+        ${user:+--user "$user"} ${loader:+--mount "type=bind,source=$loader,target=$(value loader_target),readonly"} \
         --mount "type=bind,source=$work,target=/w" -w /w "$(value image)" sh -c "$1; code=\$?; chmod -R a+rwX /w; exit \$code"
 }
 

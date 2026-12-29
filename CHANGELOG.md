@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-29)
 
+- `bloodify` itself written in Blood, in `port/`, with ready-made programs for Linux and macOS and an install script.
+  The plugin still uses the Python version.
 - Benchmark: a 1,300-line app converted with Bloodify Anything and with blood-anything, with all tests and both ports.
 - `check` also tries strings and numbers from the original's source, and the numbers next to those.
 - The report gives the time per run and the size of the original and the port.

@@ -8,10 +8,14 @@ const MEMORY: str = "1500m"
 const DOCKER_WAIT: u64 = 15
 
 /// The same bytes as bloodify/Dockerfile, so that both programs use the same image.
-const RECIPE: str = "# Blood itself is not in the image: it is mounted from the cache folder.\nARG BASE=debian:trixie-slim\nFROM $${BASE}\nRUN apt-get update && apt-get install -y --no-install-recommends clang lld python3 binutils\nENTRYPOINT []\n"
+const RECIPE: str = "# Blood itself is not in the image: it is mounted from the cache folder.\nARG BASE=debian:trixie-slim\nFROM $${BASE}\nRUN apt-get update && apt-get install -y --no-install-recommends clang lld python3 binutils\n# Blood downloads packages with git. A layer of its own, so that an older image is reused up to here.\nRUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates\nENTRYPOINT []\n"
+
+/// The `blood pkg` commands that get a network in Docker.
+const DOWNLOADS: [str; 4] = ["add", "fetch", "lock", "update"]
 
 /// Where Blood runs, as kept in the cache by `setup`. `loader` and `user` can be empty.
-struct State { native: bool, blood: str, arch: str = "", image: str = "", user: str = "", loader: str = "", loader_target: str = "" }
+/// `git`: the image can download packages; older ones cannot.
+struct State { native: bool, blood: str, arch: str = "", image: str = "", user: str = "", loader: str = "", loader_target: str = "", git: bool = false }
 
 fn base() -> str needs { std.sys.Env } { bloodify.release.env("BLOODIFY_BASE_IMAGE", "debian:trixie-slim") }
 
@@ -135,9 +139,9 @@ pub fn mount(source: str, target: str, writable: bool) -> Vec<str> {
     ["--mount", row]
 }
 
-fn run_args(s: State, options: Vec<str>) -> Vec<str> {
+fn run_args(s: State, options: Vec<str>, network: str) -> Vec<str> {
     let out: Vec<str> = [
-        "run", "--rm", "-i", "--init", "--network", "none", "--memory", MEMORY.clone(), "--platform", "linux/${s.arch}", "-e", "HOME=/tmp",
+        "run", "--rm", "-i", "--init", "--network", network.clone(), "--memory", MEMORY.clone(), "--platform", "linux/${s.arch}", "-e", "HOME=/tmp",
         "-e", "PATH=/opt/blood:/usr/local/bin:/usr/bin:/bin",
     ]
     out.append_move(mount(s.blood, "/opt/blood", false))
@@ -149,7 +153,7 @@ fn run_args(s: State, options: Vec<str>) -> Vec<str> {
 }
 
 fn in_container(s: State, command: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { bloodify.release.Problem } {
-    let args = run_args(s, [])
+    let args = run_args(s, [], "none")
     args.append_cloned(command)
     docker(args)?
 }
@@ -207,8 +211,9 @@ fn or_null(s: str) -> bloodify.json.Value { if s.is_empty() { bloodify.json.Valu
 
 fn save(s: State) needs { std.sys.Env, std.sys.Fs, bloodify.posix.Libc } fails { bloodify.release.Problem, std.sys.IoError } {
     let v = if s.native { bloodify.outcome.object(["mode", "blood"], [text("native"), text(s.blood)]) } else {
-        bloodify.outcome.object(["mode", "blood", "arch", "image", "user", "loader", "loader_target"], [
+        bloodify.outcome.object(["mode", "blood", "arch", "image", "user", "loader", "loader_target", "git"], [
             text("docker"), text(s.blood), text(s.arch), text(s.image), or_null(s.user), or_null(s.loader), or_null(s.loader_target),
+            bloodify.json.Value.Bool { value: s.git },
         ])
     }
     write(state_path()?, std.bytes.of_str(bloodify.json.dump(v, bloodify.json.Layout {})), 0o644)?
@@ -233,7 +238,7 @@ fn install_and_test() -> str
     }
     let arch = container_arch()?
     let blood = bloodify.release.install(if arch == "amd64" { "linux-x86_64" } else { "linux-arm64" })?
-    let s = State { native: false, blood, arch, image: image(arch)?, user: container_user()? }
+    let s = State { native: false, blood, arch, image: image(arch)?, user: container_user()?, git: true }
     let more = ""
     let version = version_line(in_container(s, ["blood", "--version"])?, "in Docker")?
     if version.is_empty() {
@@ -277,6 +282,7 @@ fn load() -> Option<State> needs { std.sys.Env, std.sys.Fs } {
         .Some(State {
             native: get[0] == "native", blood: get[1].clone(), arch: get[2].clone(), image: get[3].clone(), user: get[4].clone(),
             loader: get[5].clone(), loader_target: get[6].clone(),
+            git: bloodify.cases.find(v, "git") is .Some(_) && bloodify.cases.bool_field(v, "git")?,
         })
     } catch { _ => .None }
 }
@@ -317,12 +323,19 @@ pub fn blood(args: Vec<Vec<u32>>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     let words: Vec<str> = ["${s.blood}/blood"]
     if !s.native {
         let project = project_of(cwd)
+        let is_download = args.len() > 1 && args[0] == bloodify.text.of("pkg") && DOWNLOADS[0..4].any(|d| d == bloodify.text.show(args[1]))
+        if is_download && !s.git {
+            fail bloodify.release.Problem { why: "Downloading packages needs a newer container image. Run `bloodify setup`." }
+        }
+        let packages = "${bloodify.release.cache()?}/packages"
+        try { std.sys.Fs.make_dir_all(packages)? } catch { e => fail bloodify.release.from_io(e) }
         let options = mount(project, project, true)
-        options.push("-w")
-        options.push(cwd)
+        options.append_move(["-w", cwd.clone()])
+        options.append_move(mount(packages, "/packages", is_download))
+        options.append_move(["-e", "BLOOD_PKG_CACHE=/packages"])
         if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { options.push("-t") }
         words = ["docker"]
-        words.append_move(run_args(s, options))
+        words.append_move(run_args(s, options, if is_download { "bridge" } else { "none" }))
         words.push("blood")
     }
     let argv = [std.bytes.Bytes.from_vec(std.bytes.of_str(w)) for w in words]
@@ -345,7 +358,7 @@ pub fn port(path: str) -> bloodify.side.Start needs { std.sys.Env, std.sys.Fs, s
         let options = mount(linux_build(s.arch)?, "/bloodify", false)
         options.append_move(mount(folder, folder, false))
         let worker: Vec<str> = ["docker"]
-        worker.append_move(run_args(s, options))
+        worker.append_move(run_args(s, options, "none"))
         worker.push("/bloodify")
         worker.push("--worker")
         bloodify.side.Start { worker, cmd: [bloodify.text.of(seen)] }

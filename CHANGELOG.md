@@ -9,6 +9,7 @@
   image: run `bloodify setup` once. All other commands, the original and the port run as before.
 - Ready-made Blood for JSON, letter case, decimals, float formats and CSV as Python 3.14 has them.
 - Fixed: `check` crashed when only one side created an empty file, and when every recorded input was empty.
+- Fixed: `check --seconds inf` or `nan` never ended. Both are refused now.
 - Corrected the list of traps on case folding and CSV, and added one on `sum()` of floats.
 
 ## 0.1.0 (2026-12-29)

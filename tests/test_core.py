@@ -57,7 +57,10 @@ def port(source):
 def run(*argv):
     out = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-        code = cli.main(list(argv))
+        try:
+            code = cli.main(list(argv))
+        except SystemExit as e:  # argparse
+            code = e.code
     return code, out.getvalue()
 
 
@@ -198,6 +201,9 @@ def test_worker_errors():
 def test_wrong_use():
     with project():
         assert run("check", "--port", "port")[0] == 2
+        for seconds in ("inf", "nan", "x"):
+            code, out = run("check", "--port", "port", "--seconds", seconds)
+            assert code == 2 and "argument --seconds" in out, out
         assert run("report")[0] == 2
         assert run("record", "--case", "x")[0] == 2
         assert run("record", "--original", "no-such-program-here")[0] == 2

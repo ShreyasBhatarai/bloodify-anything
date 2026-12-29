@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import random
 import shlex
@@ -10,6 +11,16 @@ import sys
 
 from . import compare, measure, report
 from .project import Project, UsageError, key, make_case, text
+
+
+def finite(s):
+    """A number for argparse, but not inf or nan: a check with such an end would never stop."""
+    if not math.isfinite(float(s)):
+        raise ValueError(s)
+    return float(s)
+
+
+finite.__name__ = "float"  # the word in argparse's message
 
 
 def read_file(path):
@@ -161,7 +172,7 @@ def main(argv=None):
     r.add_argument("--inputs", metavar="FILE.jsonl")
     c = sub.add_parser("check", help="compare the port with the original")
     c.add_argument("--port", metavar="PATH")
-    c.add_argument("--seconds", type=float, default=30)
+    c.add_argument("--seconds", type=finite, default=30)
     c.add_argument("--seed", type=int)
     sub.add_parser("report", help="write and print .bloodify/REPORT.md")
     a = p.parse_args(argv)

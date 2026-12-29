@@ -110,3 +110,26 @@ jobs:
         if: always() && env.BLOODIFY
       - run: python3 port/check/stock.py "$BLOODIFY"
         if: always() && env.BLOODIFY
+  port-docker:
+    name: Check the Blood version in Docker, and with itself
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.14" }
+      # Without clang here, Blood is set up in Docker, as for a release. Built directly, the program would need newer
+      # system libraries than the container has.
+      - run: sudo find /usr/bin /usr/local/bin -name clang -delete
+      - name: Build the Blood version in Docker
+        run: |
+          bin/bloodify setup
+          sh port/build.sh test
+      - name: Bloodify in Docker, with a new cache, real downloads and no clang in PATH
+        run: python3 port/check/docker.py port/out/bloodify-linux-x86_64 port/out/drive-linux-x86_64
+      - name: Bloodify checks Bloodify
+        if: always()
+        run: python3 port/check/whole.py --self port/out/bloodify-linux-x86_64 120
+      - name: Stop both programs, also while they measure
+        if: always()
+        run: python3 port/check/stop.py port/out/bloodify-linux-x86_64

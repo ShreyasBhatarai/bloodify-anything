@@ -211,10 +211,16 @@ fn or_null(s: str) -> bloodify.json.Value { if s.is_empty() { bloodify.json.Valu
 
 fn save(s: State) needs { std.sys.Env, std.sys.Fs, bloodify.posix.Libc } fails { bloodify.release.Problem, std.sys.IoError } {
     let v = if s.native { bloodify.outcome.object(["mode", "blood"], [text("native"), text(s.blood)]) } else {
-        bloodify.outcome.object(["mode", "blood", "arch", "image", "user", "loader", "loader_target", "git"], [
-            text("docker"), text(s.blood), text(s.arch), text(s.image), or_null(s.user), or_null(s.loader), or_null(s.loader_target),
+        let names: Vec<str> = ["mode", "blood", "arch", "image", "user", "loader", "git"]
+        let values: Vec<bloodify.json.Value> = [
+            text("docker"), text(s.blood), text(s.arch), text(s.image), or_null(s.user), or_null(s.loader),
             bloodify.json.Value.Bool { value: s.git },
-        ])
+        ]
+        if !s.loader_target.is_empty() {  // only with a loader, as in the original
+            names.push("loader_target")
+            values.push(text(s.loader_target))
+        }
+        bloodify.outcome.object(names, values)
     }
     write(state_path()?, std.bytes.of_str(bloodify.json.dump(v, bloodify.json.Layout {})), 0o644)?
 }

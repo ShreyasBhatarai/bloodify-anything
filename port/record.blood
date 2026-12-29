@@ -119,7 +119,8 @@ fn read_inputs(path: Vec<u32>) -> Vec<bloodify.cases.Case> needs { std.sys.Fs } 
         let bad = line.find_index(|c| bloodify.text.is_surrogate(c))
         let case = try {
             if bad is .Some(i) { fail bloodify.cases.Usage { why: "character ${i + 1} is not UTF-8" } }
-            case_from(bloodify.json.parse(line)?)?
+            // Python skips a byte order mark here, which some editors write.
+            case_from(bloodify.json.parse(line.slice(if bloodify.text.starts_with(line, [0xfeff]) { 1 } else { 0 }, line.len()))?)?
         } catch {
             bloodify.cases.Usage { why } => fail bloodify.cases.Usage { why: "$shown line $n: $why" },
             bloodify.json.Bad { why } => fail bloodify.cases.Usage { why: "$shown line $n: $why" },

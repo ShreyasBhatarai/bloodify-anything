@@ -62,6 +62,8 @@ RUNS = {
     "empty path": (CAT, 10, [case(files={"": b""})]),
     "folder as a file": (CAT, 10, [case(files={".": b""})]),
     "file as a folder": (CAT, 10, [case(files={"a": b"", "a/b": b""})]),
+    "rights of files": ([sys.executable, "-c", "import os\nfor r, d, f in sorted(os.walk('.')):\n  for n in ['.', *sorted(f)]: print(r, n, oct(os.stat(os.path.join(r, n)).st_mode))"],
+                        10, [case(files={"a": b"1", "d/e/b": b"2"})]),
     "good, then bad": (CAT, 10, [case(stdin=b"1"), case(files={"..": b""}), case(stdin=b"3")]),
 }
 

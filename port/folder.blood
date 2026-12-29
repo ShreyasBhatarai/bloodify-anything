@@ -17,6 +17,14 @@ pub fn make(prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { blo
     }
 }
 
+/// Writes a file as Python's open() does: with the usual rights, and without waiting for the disk as `Fs.write` does.
+pub fn put(path: std.path.OsPath, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(path, .Truncate, 0o666)?
+    let done: Result<(), std.sys.IoError> = try { .Ok(std.sys.Fs.write_all(file, data)?) } catch { e => .Err(e) }
+    std.sys.Fs.close(move file)?
+    if done is .Err(e) { fail e }
+}
+
 /// Writes one file of a case and the folders above it.
 pub fn write(root: str, name: [u8], data: Vec<u8>) needs { std.sys.Fs } fails { bloodify.posix.Failed } {
     let path = std.path.OsPath.from_str(root)
@@ -34,7 +42,7 @@ pub fn write(root: str, name: [u8], data: Vec<u8>) needs { std.sys.Fs } fails { 
         }
     }
     if name == ['.'] { fail bloodify.posix.failed(std.sys.io(.IsDir, ""), bloodify.posix.quoted(bytes)) }
-    try { std.sys.Fs.write_os(path, data)? } catch { e => fail bloodify.posix.failed(e, bloodify.posix.quoted(bytes)) }
+    try { put(path, data)? } catch { e => fail bloodify.posix.failed(e, bloodify.posix.quoted(bytes)) }
 }
 
 /// `leaf` in the folder `above`; an empty one is the folder itself.

@@ -45,6 +45,13 @@ pub fn link_target(path: [u8]) -> Option<Vec<u8>> needs { Libc } {
 /// starts would inherit that.
 pub fn default_signal(s: std.sys.Signal) needs { Libc } { let _ = Libc.signal(s.number(), 0) }
 
+/// Whether this program was started with the signal ignored, as a background job of a script is. It then stays ignored.
+pub fn is_ignored(s: std.sys.Signal) -> bool needs { Libc } {
+    let ignored = Libc.signal(s.number(), 1) == 1  // SIG_IGN
+    if !ignored { default_signal(s) }
+    ignored
+}
+
 /// Kills a program and every child that it left behind.
 pub fn kill_group(pid: u32) needs { Libc } { let _ = Libc.kill(-pid.to_i32(), 9) }
 

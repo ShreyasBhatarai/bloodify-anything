@@ -80,9 +80,15 @@ RUNS = {
     "changed later": ({}, [RECORD, ["check", "--port", "same", "--seconds", "0", "--seed", "1"], ["record", "--case", "missing2"], ["report"]]),
     "wrong use": ({}, [["check"], ["report"], ["record"], RECORD, ["check"], ["check", "--port", "nope"], ["check", "--port", "same", "--seconds", "-1"],
                        ["record", "--original", "python3 other.py"], ["record", "--original", "/no/such"], ["record", "--original", "python3 -m x"]]),
+    # A stored case with a key that no version knows keeps it, also when it is found again or stored anew.
+    "unknown keys": ({".bloodify/config.json": '{"more": [1, 2.50], "original": ["%s", "app.py"], "port": "x"}' % sys.executable, ".bloodify/cases.jsonl":
+                      '{"note": "é", "id": "c4", "args": ["fail", "now"], "stdin": "", "files": {}, "unstable": false, "expected": {"id": "0", "code": 9, "out": "", "err": "", "files": {}, "timeout": false, "truncated": false, "x": 1}}\n'
+                      '{"args": [], "found": "f", "stdin": "", "files": {}, "note": {"b": 1, "a": []}, "id": "c2", "unstable": false, "expected": {"id": "0", "code": 0, "out": "", "err": "", "files": {}, "timeout": false, "truncated": false}}\n'},
+                     [["record", "--case", "x"], ["check", "--port", "exit", "--seconds", "0", "--seed", "1"], ["record", "--case", ""], ["report"]]),
+    "very long": ({}, [["record", "--original", f"{sys.executable} app.py", "--case", ""], ["check", "--port", "signs", "--seconds", "1e300", "--seed", "4"]]),
     "no cases": ({}, [["check", "--port", "same"]]),
-    "inputs": ({"empty": "\n\n", "list": "[1]\n", "key": '{"arg": []}', "type": '{"args": [1]}', "type2": '{"stdin": null}', "files": '{"files": []}', "path": '{"files": {"../x": ""}}'},
-               [["record", "--original", f"{sys.executable} app.py", "--inputs", f] for f in ("empty", "list", "key", "type", "type2", "files", "path", "nofile", ".")]),
+    "inputs": ({"empty": "\n\n", "list": "[1]\n", "key": '{"arg": []}', "type": '{"args": [1]}', "type2": '{"stdin": null}', "files": '{"files": []}', "path": '{"files": {"../x": ""}}', "bom": '\ufeff{"args": ["x"]}'},
+               [["record", "--original", f"{sys.executable} app.py", "--inputs", f] for f in ("empty", "list", "key", "type", "type2", "files", "path", "nofile", ".", "bom")]),
     "arguments": ({}, [[], ["-h"], ["--help"], ["record", "-h"], ["check", "--help"], ["report", "-h"], ["blood", "-h"], ["setup", "-h"], ["nope"], ["check", "--seconds"], ["check", "--seconds", "x"],
                        ["check", "--seconds", ""], ["check", "--seconds", "1_0"], ["check", "--seed", "1.5"], ["check", "--seed", " +7 "], ["check", "--seed", "-7"], ["check", "--bad"], ["check", "extra", "--x"],
                        ["check", "--se", "1"], ["check", "--sec", "1"], ["record", "--fi"], ["record", "--case", "-v"], ["record", "--case", "-n 5"], ["record", "--case=-v"], ["record", "--case", "-5"],
@@ -105,6 +111,7 @@ def make(folder, files):
 def plain(s):
     """Without what differs from run to run: seconds, random numbers, and the b that Python puts before the name of a program.
     Also without the quotes that some versions of Python put around the choices of an argument."""
+    s = re.sub(r"\(choose from [^)]*\)", lambda m: m[0].replace("'", ""), s)
     s = re.sub(r'"(out|err)": "([A-Za-z0-9+/=]+)"', lambda m: f'"{m[1]}": {base64.b64decode(m[2])!r}', s)
     s = re.sub(r"(\(seed \d+, )[\d.]+ s", r"\1N s", s)
     s = re.sub(r'"seconds": [\d.]+', '"seconds": N', s)
@@ -127,7 +134,7 @@ def run(argv, files, commands):
             for root, _, names in os.walk(os.path.join(folder, ".bloodify")):
                 for n in names:
                     with open(os.path.join(root, n), encoding="utf-8") as f:
-                        state[n] = plain(f.read())
+                        state[n] = plain(f.read()) + "\nrights %o" % os.fstat(f.fileno()).st_mode
             out.append({"command": c, "exit": p.returncode, "out": plain(p.stdout.decode()), "err": plain(p.stderr.decode()), **state})
         return out
     finally:

@@ -41,14 +41,22 @@ fn is_program(t: Vec<u32>) -> bool needs { std.sys.Env, std.sys.Fs } {
     std.sys.which(bloodify.text.show(t), .AllowScripts) is .Some(_)
 }
 
-fn exists(path: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_)
+fn exists(path: Vec<u32>) -> bool needs { std.sys.Fs } {
+    let .Some(bytes) = bloodify.text.encode(path) else { return false }
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(bytes.view_of()))) is .Ok(_)
 }
 
-/// os.path.normpath, which keeps two slashes at the start: POSIX lets them have a meaning of their own.
-fn normalize(path: str) -> str {
-    let clean = std.path.normalize(path)
-    if path.starts_with("//") && !path.starts_with("///") { "/$clean" } else { clean }
+/// os.path.normpath of an absolute path. Two slashes at the start stay: POSIX lets them have a meaning of their own.
+fn normalize(path: Vec<u32>) -> Vec<u32> {
+    let kept: Vec<Vec<u32>> = []
+    for part in bloodify.text.split(path, 47) {
+        if part == [46u32, 46] { kept.truncate(kept.len().saturating_sub(1)) } else if !part.is_empty() && part != [46u32] { kept.push(part.clone()) }
+    }
+    let double = bloodify.text.starts_with(path, [47, 47]) && !bloodify.text.starts_with(path, [47, 47, 47])
+    let out: Vec<u32> = if double { [47] } else { [] }
+    if kept.is_empty() { out.push(47) }
+    for part in kept { out.push(47); out.append_copy(part) }
+    out
 }
 
 /// The original's argv with project paths made absolute, since cases run in temporary folders.
@@ -59,9 +67,9 @@ pub fn argv(p: bloodify.project.Project) -> Vec<Vec<u32>>
     let out: Vec<Vec<u32>> = []
     for i in 0..given.len() {
         let a = given[i].clone()
-        let here = std.path.join(p.root, bloodify.text.show(a))
+        let here = if bloodify.text.starts_with(a, [47]) { a.clone() } else { bloodify.text.concat([bloodify.text.of("${p.root}/"), a.clone()]) }
         let on_path = i == 0 && !bloodify.text.has(a, 47) && is_program(a)
-        out.push(if !a.is_empty() && exists(here) && !on_path { bloodify.text.of(normalize(here)) } else { a })
+        out.push(if !a.is_empty() && exists(here) && !on_path { normalize(here) } else { a })
     }
     if !is_program(out[0]) {
         fail bloodify.cases.Usage { why: "cannot run the original: ${bloodify.text.repr(out[0])} not found or not executable" }

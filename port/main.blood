@@ -137,7 +137,7 @@ pub fn main() -> u8 {
         }
         if parsed.command == "setup" || parsed.command == "blood" { return install_or_run(parsed) }
         std.sys.Process.ignore_sigpipe()
-        let signals = try { std.sys.Signals.open([.Int, .Term])? } catch {
+        let signals = try { std.sys.Signals.open(if bloodify.posix.is_ignored(.Int) { [.Term] } else { [.Int, .Term] })? } catch {
             e => { std.sys.Stdio.write_err_bytes("bloodify: cannot watch for signals: ${e.kind.message()}\n") ?? (); return 1 },
         }
         let code = run(parsed, signals)

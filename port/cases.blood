@@ -20,6 +20,9 @@ pub struct Answer {
 pub struct Case {
     args: Vec<Vec<u32>>, stdin: str = "", files: Vec<File> = [], expected: Option<Answer> = .None,
     unstable: Option<bool> = .None, found: Option<Vec<u32>> = .None, id: str = "",
+    /// The line of a case that was read from cases.jsonl, to write it as it was: it can have other keys, in another
+    /// order. A case that gets changed must not have it.
+    line: str = "",
 }
 
 pub fn b64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
@@ -87,6 +90,7 @@ pub fn answer_value(a: Answer) -> bloodify.json.Value {
 }
 
 pub fn to_json(c: Case) -> bloodify.json.Value {
+    if (try bloodify.json.parse(bloodify.text.of(c.line))) is .Ok(v) { return v }
     let members: Vec<bloodify.json.Member> = [
         member("args", args_value(c.args)), member("stdin", text_value(c.stdin)), member("files", files_value(c.files)),
     ]
@@ -135,6 +139,8 @@ pub fn int_field(v: bloodify.json.Value, name: str) -> i64 fails { Damaged } {
         let n: Option<i64> = try std.num.parse_i64(digits)
         if n is .Some(n) { return n }
     }
+    // 1.0 is 1 for Python.
+    if field(v, name)? is .Float { value } { if value == std.f64.trunc(value) && std.f64.abs(value) < 1.0e9 { return value.to_i64() } }
     fail Damaged { why: "'$name' is not a whole number" }
 }
 
@@ -166,12 +172,13 @@ pub fn answer_from(v: bloodify.json.Value) -> Answer fails { Damaged } {
 }
 
 pub fn from_json(v: bloodify.json.Value) -> Case fails { Damaged } {
-    let c = Case { args: [], stdin: b64_field(v, "stdin")? }
+    let c = Case { args: [], stdin: b64_field(v, "stdin")?, line: bloodify.json.dump(v, bloodify.json.Layout {}) }
     for a in list_field(v, "args")? {
         if a is .Text { value } { c.args.push(value.clone()) } else { fail Damaged { why: "'args' is not a list of texts" } }
     }
     for m in members_field(v, "files")? { c.files.push(File { name: m.key.clone(), data: as_b64(m.value, "files")? }) }
-    if find(v, "expected") is .Some(a) { c.expected = .Some(answer_from(a)?) }
+    // A damaged answer counts as none: `check` then says that the original no longer gives it.
+    if find(v, "expected") is .Some(a) { c.expected = try { .Some(answer_from(a)?) } catch { Damaged { .. } => .None } }
     if find(v, "unstable") is .Some(_) { c.unstable = .Some(bool_field(v, "unstable")?) }
     if find(v, "found") is .Some(_) { c.found = .Some(text_field(v, "found")?) }
     if find(v, "id") is .Some(x) {

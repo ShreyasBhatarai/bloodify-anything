@@ -55,7 +55,7 @@ pub fn read(root: str, name: str) -> Option<bloodify.json.Value>
 pub fn write(root: str, name: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/.bloodify")?
     let path = "$root/.bloodify/$name"
-    std.sys.write_text("$path.tmp", content)?
+    bloodify.folder.put(std.path.OsPath.from_str("$path.tmp"), std.bytes.of_str(content))?
     std.sys.Fs.rename("$path.tmp", path)?
 }
 
@@ -105,13 +105,12 @@ pub fn Project.add(mut p: Project, move case: bloodify.cases.Case) -> str
         for c in p.cases { last = std.num.max(last, number_of(c)?) }
         case.id = "c${last + 1}"
     }
+    case.line = ""
+    case.line = bloodify.json.dump(bloodify.cases.to_json(case), bloodify.json.Layout {})
     let id = case.id.clone()
     if same is .Some(i) { p.cases[i] = move case } else { p.cases.push(move case) }
     let out = ""
-    for c in p.cases {
-        out.push(bloodify.json.dump(bloodify.cases.to_json(c), bloodify.json.Layout {}))
-        out.push("\n")
-    }
+    for c in p.cases { out.push("${c.line}\n") }
     write(p.root, "cases.jsonl", out)?
     id
 }

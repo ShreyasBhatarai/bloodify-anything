@@ -120,6 +120,7 @@ fn cleaned(t: Vec<u32>) -> str {
     out
 }
 
+/// Not `inf` and `nan`, which float() takes: with them the Python version of `check` never ends.
 pub fn number(t: Vec<u32>) -> Option<f64> {
     let n = std.num.parse_f64(cleaned(t)) ?? return .None
     if std.f64.is_finite(n) { .Some(n) } else { .None }

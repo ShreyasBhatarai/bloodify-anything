@@ -147,6 +147,19 @@ The agent runs these for you. You can also run them yourself from a clone, as `b
 | `bloodify check --port PATH` | Compares the port with the original |
 | `bloodify report` | Writes and prints the report |
 
+### The same command, written in Blood
+
+`bloodify` itself has been ported to Blood, with Bloodify checking the result. The source is in [`port/`](port). It does
+not need Python. From version 0.2.0 on, each release has ready-made programs for Linux (Ubuntu 22.04, Debian 12 or newer)
+and macOS. This script downloads the right one, checks its SHA-256 and puts it into `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ShreyasBhatarai/bloodify-anything/main/scripts/install.sh | sh
+```
+
+The plugin still uses the Python version. Each change is tested by running both on the same inputs, on Linux and macOS.
+[`port/README.md`](port/README.md) lists where they differ.
+
 ## Limits
 
 > [!WARNING]
@@ -160,8 +173,8 @@ The agent runs these for you. You can also run them yourself from a clone, as `b
 - **Passing is evidence, not proof.** Inputs that nobody tried can still differ. A longer check can find more.
 - **Some output cannot be checked.** If the original answers differently on each run, because of time or
   randomness, those cases are reported and never counted.
-- **In Docker, the port is a Linux program.**
-- **Tested on** Linux x86-64, Apple Silicon, and an Intel Mac with Docker. Linux on ARM has not been tried.
+- **In Docker, the port is a Linux program.** It does not start on Ubuntu 22.04, whose system library is too old.
+- **Tested on** Linux (x86-64 and ARM), Apple Silicon, and an Intel Mac with Docker.
 
 ## Problems
 

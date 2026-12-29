@@ -1,0 +1,88 @@
+# Builds Bloodify for every system. A tag such as v0.2.0 also makes a draft release, which a person has to publish.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths: [.github/workflows/release.yml, port/build.sh, port/release.sh, port/mac/**]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: bin/bloodify setup
+      - run: sh port/build.sh
+      - name: Try it
+        working-directory: examples/stock
+        run: ../../port/out/bloodify-* record --original "python3 stock.py" --inputs cases.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: program-${{ matrix.os }}
+          path: port/out/bloodify-*
+      # Blood has no compiler for Intel Macs, but it can compile for them. Apple's linker does the rest, below.
+      - name: Compile for Intel Macs
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: port
+        run: |
+          mkdir stand-in
+          for n in clang cc; do cp mac/clang.sh stand-in/$n; chmod +x stand-in/$n; done
+          blood=$(ls -d ~/.cache/bloodify/blood/*/)
+          CAP=$PWD/objects PATH=$PWD/stand-in:$blood:$PATH blood build bloodify.main.main --target macos-x64 -o program || true
+          ls objects/*.o
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          name: objects
+          path: port/objects/*.o
+  intel-mac:
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: objects
+          path: objects
+      - run: clang -mmacosx-version-min=12.0 -Wl,-dead_strip -Wl,-x -Wl,-w -o bloodify-macos-x86_64 objects/*.o port/mac/oldmac.c
+      - name: Try it
+        working-directory: examples/stock
+        run: ../../bloodify-macos-x86_64 record --original "python3 stock.py" --inputs cases.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: program-intel-mac
+          path: bloodify-macos-x86_64
+  pack:
+    needs: [build, intel-mac]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: program-*
+          path: port/out
+          merge-multiple: true
+      - run: sh port/release.sh "${GITHUB_REF_NAME#v}"
+        if: github.ref_type == 'tag'
+      - run: sh port/release.sh test
+        if: github.ref_type != 'tag'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archives
+          path: |
+            port/out/*.tar.gz
+            port/out/*.sha256
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" port/out/*.tar.gz port/out/*.sha256
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}

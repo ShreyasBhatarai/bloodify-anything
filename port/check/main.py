@@ -103,11 +103,13 @@ def make(folder, files):
 
 
 def plain(s):
-    """Without what differs from run to run: seconds, random numbers, and the b that Python puts before the name of a program."""
+    """Without what differs from run to run: seconds, random numbers, and the b that Python puts before the name of a program.
+    Also without the quotes that some versions of Python put around the choices of an argument."""
     s = re.sub(r'"(out|err)": "([A-Za-z0-9+/=]+)"', lambda m: f'"{m[1]}": {base64.b64decode(m[2])!r}', s)
     s = re.sub(r"(\(seed \d+, )[\d.]+ s", r"\1N s", s)
     s = re.sub(r'"seconds": [\d.]+', '"seconds": N', s)
     s = re.sub(r"\b0\.\d{6,}", "0.N", s)
+    s = re.sub(r"\(choose from [^)]*\)", lambda m: m[0].replace("'", ""), s)
     return re.sub(r"(\[Errno \d+\] [^:]*: )b'", r"\1'", s)
 
 

@@ -1,0 +1,129 @@
+namespace bloodify.report
+
+// Turns the last check into text that says what was compared, and what was not.
+
+/// True only if something was compared, nothing failed and the check itself worked.
+pub fn clean(c: bloodify.outcome.Outcome) -> bool {
+    c.error.is_empty() && c.failures.is_empty() && c.counts.recorded + c.counts.varied > 0
+}
+
+fn quoted(t: Vec<u32>) -> str {
+    if t.len() <= 600 { return bloodify.text.ascii(t) }
+    "${bloodify.text.ascii(t.slice(0, 600))}... (${t.len()} characters)"
+}
+
+fn quoted_b64(data: str) -> str { quoted(bloodify.cases.text(data)) }
+
+/// What one program did, as far as the two differ.
+fn show_answer(mut out: str, name: str, r: bloodify.cases.Answer, o: bloodify.cases.Answer, p: bloodify.cases.Answer) {
+    out.push("$name: exit ${r.code}${if r.timeout { ", did not finish" } else { "" }}\n")
+    if o.out != p.out { out.push("  stdout: ${quoted_b64(r.out)}\n") }
+    if o.err != p.err { out.push("  stderr: ${quoted_b64(r.err)}\n") }
+    for file in bloodify.diff.changed_names(o, p) {
+        if bloodify.diff.same_change(o, p, file) { continue }
+        let what = "unchanged or not created"
+        if bloodify.diff.change_of(r, file) is .Some(c) {
+            what = if c.data is .Some(data) { quoted_b64(data) } else { "deleted" }
+        }
+        out.push("  file ${bloodify.text.ascii(file)}: $what\n")
+    }
+}
+
+/// Points at the first difference if the texts are too long to find it by eye.
+fn show_place(mut out: str, o: bloodify.cases.Answer, p: bloodify.cases.Answer) {
+    let fields = bloodify.diff.fields(o, p)
+    if fields.is_empty() || o.code != p.code || p.timeout { return }
+    let s = bloodify.diff.sides(fields[0], o, p)
+    let a = if s.original is .Some(t) { t.clone() } else { [] }
+    let b = if s.port is .Some(t) { t.clone() } else { [] }
+    let d = bloodify.diff.first_difference(a, b)
+    if std.num.max(a.len(), b.len()) <= 200 { return }
+    if d.original is .Some(x) && d.port is .Some(y) {
+        let (x, y) = bloodify.diff.quote_both(x, y, 200)
+        out.push("first difference, ${s.place} line ${d.line}:\n  original: $x\n  port    : $y\n")
+    }
+}
+
+pub fn show(f: bloodify.outcome.Failure) -> str {
+    let out = "### ${if f.id.is_empty() { "not saved" } else { f.id.clone() }}: ${f.title}\nSeen ${f.count} time(s).\n\n```\n"
+    let args = [bloodify.text.ascii(a) for a in f.case.args]
+    out.push("args:   [${std.text.join(args, ", ")}]\n")
+    if !f.case.stdin.is_empty() { out.push("stdin:  ${quoted_b64(f.case.stdin)}\n") }
+    for file in f.case.files { out.push("file:   ${bloodify.text.ascii(file.name)} = ${quoted_b64(file.data)}\n") }
+    show_answer(mut out, "original", f.original, f.original, f.port)
+    show_answer(mut out, "port", f.port, f.original, f.port)
+    show_place(mut out, f.original, f.port)
+    out.push("```\n")
+    out
+}
+
+fn not_covered(c: bloodify.outcome.Outcome) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.counts.varied == 0 { out.push("any input beyond the recorded cases") }
+    let failed = false
+    for x in c.exit_codes { failed = failed || x != 0 }
+    if !c.exit_codes.contains(0) { out.push("a successful run: the original never exited with 0") }
+    if !failed { out.push("errors: the original never exited with anything but 0") }
+    let codes = std.text.join(["$x" for x in c.exit_codes], ", ")
+    out.push("exit codes other than ${if codes.is_empty() { "none" } else { codes }}")
+    if !c.used.stdin { out.push("standard input: no case has any") }
+    if !c.used.input_files { out.push("input files: no case has any") }
+    if !c.used.files_written { out.push("files written, changed or deleted: the original never did that") }
+    if !c.used.stderr { out.push("messages on stderr: the original never wrote any") }
+    if c.shapes.len() == 1 {
+        let form = bloodify.text.ascii(c.shapes[0])
+        out.push("other ways to call it: every case used the form `${form[1..form.len() - 1]}`")
+    }
+    out.push("flags and options that no recorded case uses")
+    if c.counts.crashed != 0 {
+        out.push("stderr of ${c.counts.crashed} input(s) that crashed the original or made it print its own source path")
+    }
+    if c.counts.unfinished != 0 {
+        out.push("${c.counts.unfinished} input(s) on which the original ran too long or printed too much")
+    }
+    out.push("input that is not valid UTF-8, unless a recorded case has it")
+    out.push("speed and memory use")
+    out.push("file permissions and empty folders")
+    out.push("environment variables, the clock, the network and terminals")
+    out
+}
+
+pub fn summary(c: bloodify.outcome.Outcome) -> str {
+    let n = c.counts
+    let total = n.recorded + n.varied
+    let head = if !c.error.is_empty() {
+        "CHECK FAILED: ${c.error}"
+    } else if total == 0 {
+        "NOTHING WAS COMPARED, so nothing is known about the port."
+    } else if !c.failures.is_empty() {
+        "${n.recorded_failed + n.varied_failed} of $total inputs gave a different result, in ${c.failures.len()} kind(s)."
+    } else {
+        "No difference found in $total inputs. Other inputs may still differ."
+    }
+    let stopped = if c.stopped.is_empty() { "not finished" } else { c.stopped.clone() }
+    let recorded = "Recorded cases: ${n.recorded - n.recorded_failed} of ${n.recorded} match."
+    let varied = "Varied inputs: ${n.varied - n.varied_failed} of ${n.varied} match"
+    "$head\n$recorded $varied (seed ${c.seed}, ${c.seconds} s, $stopped)."
+}
+
+pub fn render(c: bloodify.outcome.Outcome, warnings: Vec<str>) -> str {
+    let out = "# Bloodify report\n\n"
+    for w in warnings { out.push("WARNING: $w\n\n") }
+    let crashes = if c.counts.crashed != 0 { " (except for crashes, see Not covered)" } else { "" }
+    out.push("${summary(c)}\n\nCompared exactly: exit code, stdout, stderr$crashes, and files created, changed or deleted.\n\n")
+    if !c.failures.is_empty() {
+        out.push("## Failing\n\n")
+        for f in c.failures { out.push("${show(f)}\n") }
+    }
+    if !c.unstable.is_empty() || c.counts.varied_unstable != 0 {
+        out.push("## Unstable (not counted as evidence)\n\n")
+        for u in c.unstable { out.push("- ${u.id}: ${u.why}\n") }
+        if c.counts.varied_unstable != 0 {
+            out.push("- ${c.counts.varied_unstable} varied input(s): the original gave two different answers\n")
+        }
+        out.push("\n")
+    }
+    out.push("## Not covered\n\n")
+    for x in not_covered(c) { out.push("- $x\n") }
+    out
+}

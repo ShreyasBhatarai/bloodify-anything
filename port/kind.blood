@@ -1,0 +1,115 @@
+namespace bloodify.kind
+
+// Judges two answers to the same input: whether they differ, in which way, and how to say it.
+
+/// Seconds that one program may take for one case.
+pub const TIMEOUT: u64 = 10
+
+/// Nothing to compare: the program did not end by itself.
+pub fn unfinished(a: bloodify.cases.Answer) -> bool { a.timeout || a.truncated }
+
+pub fn same(a: bloodify.cases.Answer, b: bloodify.cases.Answer) -> bool {
+    a.timeout == b.timeout && bloodify.diff.fields(a, b).is_empty()
+}
+
+/// The original died with its own internals on stderr (such as a traceback naming its source file). No port can print
+/// that text, so stderr is left out of the comparison and counted.
+pub fn crashed(own_paths: Vec<Vec<u32>>, o: bloodify.cases.Answer) -> bool {
+    if o.code < 0 { return true }
+    let err = bloodify.cases.text(o.err)
+    own_paths.any(|p| bloodify.text.contains(err, p))
+}
+
+/// The parts that differ, or the time limit. `None` when the original did not finish: nothing to compare.
+pub enum Verdict { Unfinished, Hang, Fields { fields: Vec<bloodify.diff.Field> } }
+
+pub fn differs(own_paths: Vec<Vec<u32>>, o: bloodify.cases.Answer, p: bloodify.cases.Answer) -> Verdict {
+    if unfinished(o) { return .Unfinished }
+    if p.timeout { return .Hang }
+    let fields = bloodify.diff.fields(o, p)
+    if crashed(own_paths, o) { fields.retain(|f| f != bloodify.diff.Field.Err) }
+    .Fields { fields }
+}
+
+/// Whether the original still gives its recorded answer. A traceback holds the place of the source and of the language,
+/// so its text changes when the project or the computer does.
+pub fn as_recorded(own_paths: Vec<Vec<u32>>, o: bloodify.cases.Answer, expected: bloodify.cases.Answer) -> bool {
+    if same(o, expected) { return true }
+    let a = o.clone()
+    let b = expected.clone()
+    a.err = ""
+    b.err = ""
+    crashed(own_paths, o) && same(a, b)
+}
+
+/// Each run of characters that `is` accepts replaced by `with`.
+fn runs(t: [u32], is: (u32) -> bool, with: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let inside = false
+    for c in t {
+        let now = is(c)
+        if !now { out.push(c) } else if !inside { for w in with { out.push(w) } }
+        inside = now
+    }
+    out
+}
+
+/// Text with its values removed, so the same bug on other values looks the same.
+pub fn outline(t: Vec<u32>) -> Vec<u32> {
+    let s = runs(t, |c| c == 32 || c == 9 || c == 13 || c == 10, [])
+    s = runs(s, |c| bloodify.unicode.is_decimal(c), [57])
+    s = runs(s, |c| bloodify.unicode.is_word(c) && !bloodify.unicode.is_decimal(c), [97])
+    s = runs(s, |c| bloodify.unicode.is_space(c), [63])  // rare blanks such as U+2028 are one kind
+    s.truncate(24)
+    s
+}
+
+/// The words between blanks.
+fn words(t: Vec<u32>) -> Vec<Vec<u32>> {
+    let parts = bloodify.text.split(runs(t, |c| bloodify.unicode.is_space(c), [32]), 32)
+    parts.retain(|p| !p.is_empty())
+    parts
+}
+
+fn last_line(t: Vec<u32>) -> Vec<u32> {
+    let lines = bloodify.text.split(bloodify.text.strip(t), 10)
+    lines[lines.len() - 1].clone()
+}
+
+/// A key, not meant for people. Mismatches with the same key are treated as one problem.
+pub fn kind_of(fields: Vec<bloodify.diff.Field>, o: bloodify.cases.Answer, p: bloodify.cases.Answer) -> Vec<u32> {
+    if fields[0] == .Code {
+        let said = runs(last_line(bloodify.cases.text(o.err)), |c| bloodify.unicode.is_decimal(c), [57])
+        said.truncate(40)
+        return bloodify.text.concat([bloodify.text.of("exit ${o.code} ${p.code} "), said])
+    }
+    let s = bloodify.diff.sides(fields[0], o, p)
+    let (.Some(a), .Some(b)) = (s.original, s.port) else { return bloodify.text.of("${s.place} on one side") }
+    let d = bloodify.diff.first_difference(a, b)
+    if d.original is .None { return bloodify.text.of("${s.place} extra lines") }
+    if d.port is .None { return bloodify.text.of("${s.place} missing lines") }
+    let u = outline(d.original_part)
+    let v = outline(d.port_part)
+    if u == v && words(d.original_part) == words(d.port_part) { return bloodify.text.of("${s.place} spacing") }
+    bloodify.text.concat([bloodify.text.of("${s.place} "), u, [32], v])
+}
+
+/// One line for people that says what differs.
+pub fn title(kind: Vec<u32>, o: bloodify.cases.Answer, p: bloodify.cases.Answer) -> str {
+    if kind == bloodify.text.of("hang") { return "the port did not finish in $TIMEOUT seconds" }
+    if kind == bloodify.text.of("random") { return "the port gives different answers to the same input" }
+    if o.code != p.code { return "exit code ${p.code} instead of ${o.code}" }
+    let fields = bloodify.diff.fields(o, p)
+    if fields.is_empty() { return "" }
+    let s = bloodify.diff.sides(fields[0], o, p)
+    let (.Some(a), .Some(b)) = (s.original, s.port) else {
+        return "${s.place} is created, changed or deleted on one side only"
+    }
+    let d = bloodify.diff.first_difference(a, b)
+    if d.original is .None { return "${s.place}: only the port has a line ${d.line}" }
+    if d.port is .None { return "${s.place}: only the original has a line ${d.line}" }
+    let (x, y) = bloodify.diff.quote_both(d.original_part, d.port_part, 60)
+    let left = if d.original_part.is_empty() { "nothing" } else { x }
+    let right = if d.port_part.is_empty() { "nothing" } else { y }
+    "${s.place} line ${d.line}: the original has $left where the port has $right"
+}

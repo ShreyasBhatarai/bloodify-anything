@@ -1,0 +1,17 @@
+namespace bloodify.tokens
+
+fn shown(items: Vec<Vec<u32>>) -> str { std.text.join([bloodify.text.ascii(x) for x in items], " ") }
+
+test "takes a text apart" {
+    assert shown(tokens(bloodify.text.of("\"a\"\"b\" -1.5e3x \"un\r\n.."))) == r#"'"a""b"' ' ' '-1.5e3' 'x' ' ' '"' 'un' '\r\n' '.' '.'"#
+    assert shown(tokens(bloodify.text.of("\"\"\""))) == r#"'""' '"'"#
+}
+
+test "numbers" {
+    for s in ["1", "-1_0.5", ".5", "5.", "1e-7", "٣"] { assert is_number(bloodify.text.of(s)) }
+    for s in ["", "-", ".", "1e", "e5", "--1", "_1"] { assert !is_number(bloodify.text.of(s)) }
+}
+
+test "places outside the folder" {
+    assert shown(outside(bloodify.text.of("see /etc/x a/../b ok ~/q -/z a/b 1/2"))) == "'/etc/x' '/z' 'a/../b' '~/q'"
+}

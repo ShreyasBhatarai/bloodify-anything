@@ -1,0 +1,62 @@
+namespace bloodify.normal
+
+// Whether two texts are the same after NFKC. That holds exactly when they are the same after NFKD, which
+// needs less: every character is replaced by its parts, and the marks after a letter are put in order.
+
+fn class_of(c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = CLASSES.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if CLASSES[mid * 3] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 && c <= CLASSES[lo * 3 - 2] { CLASSES[lo * 3 - 1] } else { 0 }
+}
+
+/// The form of each character of `wanted` that has one.
+fn forms_of(wanted: Set<u32>) -> Map<u32, Vec<u32>> {
+    let out: Map<u32, Vec<u32>> = Map.new()
+    for line in decompositions() {
+        let t = bloodify.text.of(line)
+        let i: u64 = 0
+        while i < t.len() {
+            let n = (if t[i + 1] < 58 { t[i + 1] - 48 } else { t[i + 1] - 87 }).to_u64()
+            if wanted.contains(t[i]) { out.insert(t[i], t.slice(i + 2, i + 2 + n)) }
+            i += 2 + n
+        }
+    }
+    out
+}
+
+fn decompose(t: Vec<u32>) -> Vec<u32> {
+    let wanted: Set<u32> = Set.new()
+    for c in t { if c > 127 { wanted.insert(c) } }
+    let forms = forms_of(wanted)
+    let out: Vec<u32> = []
+    for c in t {
+        if c >= 0xac00 && c <= 0xd7a3 {  // a Hangul syllable
+            let s = c - 0xac00
+            out.push(0x1100 + s / 588)
+            out.push(0x1161 + s % 588 / 28)
+            if s % 28 > 0 { out.push(0x11a7 + s % 28) }
+        } else if forms.get_view(c) is .Some(form) {
+            for x in form { out.push(x) }
+        } else {
+            out.push(c)
+        }
+    }
+    // Marks of a lower class go first; those of the same class keep their order.
+    for i in 1..out.len() {
+        let c = out[i]
+        let k = class_of(c)
+        let at = i
+        while k > 0 && at > 0 && class_of(out[at - 1]) > k {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = c
+    }
+    out
+}
+
+pub fn look_alike(x: Vec<u32>, y: Vec<u32>) -> bool { x == y || decompose(x) == decompose(y) }

@@ -1,0 +1,31 @@
+namespace bloodify.text
+
+test "bytes that are not UTF-8 survive" {
+    let bytes: Vec<u8> = [0x61, 0xff, 0xe2, 0x82, 0x41, 0xc3, 0xa9, 0xed, 0xa0, 0x80, 0xf0, 0x9f, 0x99, 0x82]
+    let t = decode(bytes)
+    assert t == [0x61u32, 0xdcff, 0xdce2, 0xdc82, 0x41, 0xe9, 0xdced, 0xdca0, 0xdc80, 0x1f642]
+    let .Some(back) = encode(t) else { assert false; return }
+    assert back.view_of() == bytes.view_of()
+    assert encode([0xd800]) is .None
+}
+
+test "quotes as Python does" {
+    assert ascii(of("é\t\\ 🙂\u{7f}")) == r#"'\xe9\t\\ \U0001f642\x7f'"#
+    assert repr(of("é\u{a0}'")) == "\"é\\xa0'\""
+    assert repr(of("'\"")) == r#"'\'"'"#
+    assert repr([0xdcff]) == r#"'\udcff'"# && show([0x61, 0xdcff]) == r#"a\udcff"#
+}
+
+test "lines end where Python ends them" {
+    let lines = split_lines(of("a\r\nb\rc\u{2028}\n\nd"))
+    let shown = std.text.join([ascii(x) for x in lines], " ")
+    assert shown == r#"'a\r\n' 'b\r' 'c\u2028' '\n' '\n' 'd'"#
+    assert split_lines([]).is_empty() && split([], 10).len() == 1
+}
+
+test "sorts and finds" {
+    let items = sorted_set([of("b"), of("é"), of("a"), of("b"), of("")])
+    assert items.len() == 4 && items[0].is_empty() && items[3] == of("é")
+    assert found(items, of("b")) && !found(items, of("c"))
+    assert replace(of("aXbXc"), of("X"), of("--"), 1) == of("a--bXc")
+}

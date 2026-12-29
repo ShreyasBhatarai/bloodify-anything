@@ -1,0 +1,19 @@
+namespace bloodify.unicode
+
+fn upper_of(s: str) -> str { bloodify.text.show(upper(bloodify.text.of(s))) }
+fn lower_of(s: str) -> str { bloodify.text.show(lower(bloodify.text.of(s))) }
+fn title_of(s: str) -> str { bloodify.text.show(title(bloodify.text.of(s))) }
+fn swapped(s: str) -> str { bloodify.text.show(swap_case(bloodify.text.of(s))) }
+
+test "changes case like Python" {
+    assert upper_of("straße ﬁ ŉ") == "STRASSE FI ʼN"
+    assert lower_of("ΑΣ ΑΣΑ Σ İ") == "ας ασα σ i\u{307}"
+    assert title_of("ǆ they're ßx") == "ǅ They'Re Ssx"
+    assert swapped("aB ǅ ß İ") == "Ab ǅ SS i\u{307}"
+}
+
+test "knows letters and digits of every script" {
+    assert is_alpha(0x91a) && !is_alpha(0x0660) && is_alnum(0x0660) && is_decimal(0x0660)
+    assert is_word(95) && is_alnum(0xb2) && !is_decimal(0xb2)
+    assert !is_printable(0xa0) && is_printable(0xe9) && !is_printable(0xdcff)
+}

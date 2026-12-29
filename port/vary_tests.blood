@@ -1,0 +1,34 @@
+namespace bloodify.vary
+
+fn stored(args: Vec<Vec<u32>>, stdin: str) -> bloodify.cases.Case {
+    let answer = bloodify.cases.Answer { id: [], code: 0, out: "", err: "", files: [] }
+    bloodify.cases.Case { args: args.clone(), stdin: bloodify.cases.b64(std.bytes.of_str(stdin)), expected: .Some(answer) }
+}
+
+test "a seed gives Python's variations" {
+    let v = Varier.new([stored([[53]], "a 1\nb 2\n")], std.bigint.BigInt.from_u64(3))
+    let texts: Vec<str> = []
+    for _i in 0..4u64 {
+        let .Some(c) = v.next() else { assert false; return }
+        texts.push(bloodify.text.show(bloodify.cases.text(c.stdin)))
+    }
+    assert texts[0] == "a -00\nb 2\n" && texts[1] == "a 123456789.987654321\nb 2\n"
+    assert texts[2] == "a -1\nb 2\n" && texts[3] == "a 1\nb 2.5\n"
+}
+
+test "no cases, no variations" {
+    let v = Varier.new([], std.bigint.BigInt.zero())
+    assert v.next() is .None
+}
+
+test "paths and flags stay as they are" {
+    let args = ["--top", "a/b", "x.csv", "-5", "word", "..", "x.csv\n", "1.5", "a.toolongext"]
+    let c = stored([bloodify.text.of(a) for a in args], "")
+    assert free_args(c) == [3u64, 4, 7, 8]
+    assert bloodify.text.show(shape(c)) == "--top FILE FILE NUMBER word FILE FILE NUMBER a.toolongext"
+}
+
+test "never names a new place outside the folder" {
+    assert !is_safe([], bloodify.text.of("see /etc/x")) && !is_safe([], bloodify.text.of("a/../b"))
+    assert is_safe([bloodify.text.of("/etc/x")], bloodify.text.of("see /etc/x")) && is_safe([], bloodify.text.of("a/b 1/2"))
+}

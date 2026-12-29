@@ -1,0 +1,147 @@
+namespace bloodify.main
+
+// Command line of Bloodify. Exit codes: 0 fine, 1 mismatch or failed check, 2 wrong use.
+
+fn digest(path: Vec<u32>) -> str needs { std.sys.Fs } fails { bloodify.cases.Usage } {
+    std.enc.hex_str(std.crypto.sha256(bloodify.record.read_file(path)?))
+}
+
+/// The keys of all recorded cases, sorted.
+fn keys(p: bloodify.project.Project) -> Vec<str> {
+    let out = [bloodify.cases.key(c) for c in p.cases]
+    out.sort()
+    out
+}
+
+/// The port that a check used last, or an empty text.
+fn known_port(p: bloodify.project.Project) -> Vec<u32> {
+    if bloodify.cases.find_in(p.config.view_of(), "port") is .Some(v) { if v is .Text { value } { return value.clone() } }
+    []
+}
+
+fn check(root: str, a: bloodify.args.Parsed, signals: std.sys.SignalWatcher) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.os.Libc,
+        bloodify.posix.Libc,
+    }
+    fails { bloodify.side.Broken, std.sys.IoError, bloodify.cases.Damaged, bloodify.cases.Usage, std.os.Errno } {
+    let p = bloodify.project.Project.open(root)?
+    let port = a.some("--port") ?? known_port(p)
+    if port.is_empty() { fail bloodify.cases.Usage { why: "no port yet: use check --port PATH" } }
+    let path = bloodify.record.join(root, port)
+    if !bloodify.record.is_file(path) { fail bloodify.cases.Usage { why: "no such port: ${bloodify.text.show(port)}" } }
+    if p.cases.is_empty() { fail bloodify.cases.Usage { why: "no recorded cases yet: use record first" } }
+    let seconds = if a.value("--seconds") is .Some(s) { bloodify.args.number(s) ?? 30.0 } else { 30.0 }
+    if seconds < 0.0 { fail bloodify.cases.Usage { why: "--seconds cannot be negative" } }
+    let _checked = bloodify.original.argv(p)?
+    let content = bloodify.record.read_file(path)?
+    let start = if content.len() > 1 && content[0] == '#' && content[1] == '!' {  // a plain script runs on this machine
+        bloodify.side.Start { worker: bloodify.side.host()?, cmd: [path] }
+    } else {
+        try { bloodify.toolchain.port(bloodify.text.show(path))? } catch {
+            bloodify.release.Problem { why } => fail bloodify.side.Broken.Worker { why },
+        }
+    }
+    let given: Option<std.bigint.BigInt> = if a.value("--seed") is .Some(s) { bloodify.args.whole(s) } else { .None }
+    let number: u64 = 0
+    for b in std.sys.Random.bytes(7)? { number = number * 256 + b.to_u64() }
+    let seed = given ?? std.bigint.BigInt.from_u64(number % 1_000_000)
+    p.set("port", bloodify.json.Value.Text { value: port })
+    p.save_config()?
+    let sha = std.enc.hex_str(std.crypto.sha256(content))
+    let r = bloodify.check.run(move p, start, seconds, seed, signals)?
+    let result = bloodify.outcome.to_json(r.outcome, sha, keys(r.project))
+    bloodify.project.write(root, "last-check.json", "${bloodify.json.dump(result, bloodify.json.Layout { indent: .Some(1) })}\n")?
+    for f in r.outcome.failures { std.sys.Stdio.write_out("${bloodify.report.show(f)}\n")? }
+    std.sys.Stdio.write_out("${bloodify.report.summary(r.outcome)}\n")?
+    let n = r.outcome.unstable.len()
+    if n > 0 { std.sys.Stdio.write_out("$n recorded case(s) are unstable and were not counted.\n")? }
+    if bloodify.report.clean(r.outcome) { 0 } else { 1 }
+}
+
+fn report(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, bloodify.cases.Damaged, bloodify.cases.Usage } {
+    let p = bloodify.project.Project.open(root)?
+    let .Some(last) = bloodify.project.read(root, "last-check.json")? else {
+        fail bloodify.cases.Usage { why: "nothing to report yet: use check first" }
+    }
+    let warnings: Vec<str> = []
+    let path = bloodify.record.join(root, known_port(p))
+    let sha = bloodify.text.show(bloodify.cases.text_field(last, "port_sha256")?)
+    if !bloodify.record.is_file(path) || digest(path)? != sha { warnings.push("the port changed after this check. Run check again.") }
+    let then: Vec<str> = []
+    for k in bloodify.cases.list_field(last, "cases")? { if k is .Text { value } { then.push(bloodify.text.show(value)) } }
+    if keys(p) != then { warnings.push("the recorded cases changed after this check. Run check again.") }
+    let outcome = bloodify.outcome.from_json(last)?
+    let out = bloodify.report.render(outcome, warnings)
+    bloodify.project.write(root, "REPORT.md", out)?
+    std.sys.Stdio.write_out(out)?
+    if bloodify.report.clean(outcome) && warnings.is_empty() { 0 } else { 1 }
+}
+
+fn run(a: bloodify.args.Parsed, signals: std.sys.SignalWatcher) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.os.Libc,
+        bloodify.posix.Libc,
+    } {
+    let (code, why): (u8, str) = try {
+        let root = std.sys.Fs.resolve(".")?
+        let code: u8 = match a.command {
+            "record" => { bloodify.record.run(root, a, signals)?; 0 },
+            "check" => check(root, a, signals)?,
+            _ => report(root)?,
+        }
+        (code, "")
+    } catch {
+        bloodify.cases.Usage { why } => (2, why),
+        bloodify.side.Broken.Worker { why } => (1, why),
+        bloodify.side.Broken.Stopped => (130, "stopped; the last check result was not changed"),
+        bloodify.cases.Damaged { why } => (1, why),
+        std.sys.IoError { kind, path } => (1, "${kind.message()}${if path.is_empty() { "" } else { ": $path" }}"),
+        e => (1, e.message()),
+    }
+    if why.len() > 0 { std.sys.Stdio.write_err_bytes("bloodify: $why\n") ?? () }
+    code
+}
+
+/// These two run other programs in the foreground, so a signal ends them all together.
+fn install_or_run(a: bloodify.args.Parsed) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, bloodify.posix.Libc } {
+    try {
+        if a.command == "blood" {
+            let dashes = !a.rest.is_empty() && a.rest[0] == bloodify.text.of("--")
+            return bloodify.toolchain.blood(a.rest.slice(if dashes { 1 } else { 0 }, a.rest.len()))?
+        }
+        let done = bloodify.toolchain.setup()?
+        std.sys.Stdio.write_out("$done\n") ?? ()
+        0
+    } catch { bloodify.release.Problem { why } => { std.sys.Stdio.write_err_bytes("bloodify: $why\n") ?? (); 1 } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, bloodify.posix.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() > 2 && args[0] == bloodify.execute.RELAY {
+            return try { bloodify.execute.relay(args.slice(1, args.len()))? } catch { _ => 1 }
+        }
+        if args.len() == 1 && args[0] == "--worker" {
+            return try { bloodify.worker.serve()?; 0 } catch { std.sys.IoError { .. } => 1 }
+        }
+        let argv: Vec<Vec<u32>> = []
+        for i in 0..args.len() { argv.push(bloodify.text.decode((std.os.arg_bytes(i) ?? std.bytes.Bytes.new()).view_of())) }
+        let parsed = try { bloodify.args.parse(argv)? } catch {
+            bloodify.args.Stop { code, text } => {
+                if code == 0 { std.sys.Stdio.write_out(text) ?? () } else { std.sys.Stdio.write_err_bytes(text) ?? () }
+                return code
+            },
+        }
+        if parsed.command == "setup" || parsed.command == "blood" { return install_or_run(parsed) }
+        std.sys.Process.ignore_sigpipe()
+        let signals = try { std.sys.Signals.open([.Int, .Term])? } catch {
+            e => { std.sys.Stdio.write_err_bytes("bloodify: cannot watch for signals: ${e.kind.message()}\n") ?? (); return 1 },
+        }
+        let code = run(parsed, signals)
+        signals.close() ?? ()
+        code
+    }
+}

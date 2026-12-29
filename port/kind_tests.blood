@@ -1,0 +1,27 @@
+namespace bloodify.kind
+
+fn printed(line: str, code: i64) -> bloodify.cases.Answer {
+    bloodify.cases.Answer { id: bloodify.text.of("0"), code, out: bloodify.cases.b64(std.bytes.of_str(line)), err: "", files: [] }
+}
+
+fn named(o: bloodify.cases.Answer, p: bloodify.cases.Answer) -> str {
+    match differs([], o, p) {
+        .Unfinished => "unfinished",
+        .Hang => "hang",
+        .Fields { fields } => if fields.is_empty() { "" } else { bloodify.text.show(kind_of(fields, o, p)) },
+    }
+}
+
+test "the same mistake with other words is one kind" {
+    assert named(printed("a 12\n", 0), printed("a 12\n", 0)) == ""
+    assert named(printed("total 12.50\n", 0), printed("total 12,50\n", 0)) == named(printed("total 99.10\n", 0), printed("total 99,10\n", 0))
+    assert named(printed("a  b\n", 0), printed("a b\n", 0)) != named(printed("a b\n", 0), printed("a c\n", 0))
+    assert title(bloodify.text.of("x"), printed("", 0), printed("", 3)) == "exit code 3 instead of 0"
+}
+
+test "a port that does not finish is a hang, an original that does not is no evidence" {
+    let slow = printed("", 0)
+    slow.timeout = true
+    assert named(printed("", 0), slow) == "hang"
+    assert named(slow, printed("", 0)) == "unfinished"
+}

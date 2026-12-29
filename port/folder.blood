@@ -1,0 +1,121 @@
+namespace bloodify.folder
+
+// The folder in which a program runs: its files before and after.
+
+pub struct Found { name: Vec<u8>, data: Vec<u8> }
+
+pub struct Snapshot { files: Vec<Found>, big: bool }
+
+/// A new, empty folder with a name that starts with `prefix`, for this user only.
+pub fn make(prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { bloodify.posix.Failed } {
+    loop {
+        let random = try { std.sys.Random.bytes(8)? } catch { e => fail bloodify.posix.Failed { why: e.message() } }
+        let path = "$prefix${std.enc.hex_str(random)}"
+        try { std.sys.Fs.create_dir_mode(path, 0o700)?; return path } catch {
+            e => if !(e.kind is .Exists) { fail bloodify.posix.failed(e, bloodify.posix.quoted(std.bytes.of_str(path))) },
+        }
+    }
+}
+
+/// Writes one file of a case and the folders above it.
+pub fn write(root: str, name: [u8], data: Vec<u8>) needs { std.sys.Fs } fails { bloodify.posix.Failed } {
+    let path = std.path.OsPath.from_str(root)
+    let start = path.len()
+    path.push(name)
+    let bytes = path.clone().into_bytes().into_vec()
+    for i in start + 1..bytes.len() {
+        if bytes[i] != '/' { continue }
+        let above = std.path.OsPath.from_bytes(bytes[0..i])
+        try { std.sys.Fs.create_dir_mode_os(above, 0o777)? } catch {
+            e => {
+                let there = e.kind is .Exists && (try std.sys.Fs.stat_follow_os(above)) is .Ok(s) && s.kind is .Dir
+                if !there { fail bloodify.posix.failed(e, bloodify.posix.quoted(bytes[0..i])) }
+            },
+        }
+    }
+    if name == ['.'] { fail bloodify.posix.failed(std.sys.io(.IsDir, ""), bloodify.posix.quoted(bytes)) }
+    try { std.sys.Fs.write_os(path, data)? } catch { e => fail bloodify.posix.failed(e, bloodify.posix.quoted(bytes)) }
+}
+
+/// `leaf` in the folder `above`; an empty one is the folder itself.
+fn join(above: [u8], leaf: [u8]) -> Vec<u8> {
+    let out = above.to_vec()
+    if out.len() > 0 && leaf.len() > 0 { out.push('/') }
+    out.append_copy(leaf.to_vec())
+    out
+}
+
+/// The names in a folder, in the order of the system, or none if it cannot be read.
+fn names(path: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let out: Vec<Vec<u8>> = []
+    let dir = try { std.os.DirFd.open_dir_bytes(path)? } catch { std.os.Errno { .. } => return out }
+    let cursor = std.os.DirCursor.new()
+    let into = std.bytes.Bytes.new()
+    while (cursor.next(dir, mut into, 65536) ?? .None) is .Some(d) {
+        out.push(into.view_of()[d.name_off..d.name_off + d.name_len].to_vec())
+    }
+    dir.close_quiet()
+    out
+}
+
+/// At most one byte more than is kept.
+fn contents(path: [u8]) -> Vec<u8> needs { std.sys.Fs, bloodify.posix.Libc } fails { std.sys.IoError } {
+    let p = std.path.OsPath.from_bytes(path)
+    let fd = try { std.sys.Fs.open_mode_os(p, .Read, 0)? } catch {
+        e => {
+            if !(e.kind is .Denied) { fail e }
+            bloodify.posix.make_readable(path)
+            std.sys.Fs.open_mode_os(p, .Read, 0)?
+        },
+    }
+    let into = std.bytes.Bytes.new()
+    let got = try {
+        while into.len() <= bloodify.execute.CAP && std.sys.Fs.read_some(fd, mut into)? > 0 {}
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close(move fd)?
+    if !got { fail std.sys.io(.Invalid, "") }
+    into.truncate(bloodify.execute.CAP + 1)
+    into.into_vec()
+}
+
+fn walk(root: [u8], below: [u8], mut into: Snapshot)
+    needs { std.sys.Fs, std.os.Libc, bloodify.posix.Libc } fails { bloodify.posix.Failed } {
+    let folders: Vec<Vec<u8>> = []
+    let base = join(root, below)
+    for leaf in names(base) {
+        let path = join(base, leaf)
+        let name = join(below, leaf)
+        let stat = try { std.sys.Fs.stat_os(std.path.OsPath.from_bytes(path))? } catch { std.sys.IoError { .. } => continue }
+        let data: Vec<u8> = match stat.kind {
+            .Dir => { folders.push(name); continue },
+            .Symlink => {
+                let text = std.bytes.of_str("symlink to ")
+                text.append_copy(bloodify.posix.link_target(path) ?? [])
+                text
+            },
+            .File => try { contents(path)? } catch { e => fail bloodify.posix.failed(e, bloodify.posix.quoted(path)) },
+            .Other => std.bytes.of_str("special file"),  // reading a FIFO would hang
+        }
+        into.big = into.big || data.len() > bloodify.execute.CAP
+        data.truncate(bloodify.execute.CAP)
+        into.files.push(Found { name, data })
+    }
+    for f in folders { walk(root, f, mut into)? }
+}
+
+/// Contents of every file under root, and whether one was too big to keep whole.
+pub fn snapshot(root: str) -> Snapshot needs { std.sys.Fs, std.os.Libc, bloodify.posix.Libc } fails { bloodify.posix.Failed } {
+    let s = Snapshot { files: [], big: false }
+    walk(std.bytes.of_str(root), [], mut s)?
+    s
+}
+
+/// Removes the folder with everything in it, as far as possible.
+pub fn remove(path: str) needs { std.os.Libc } {
+    let at = std.text.rfind(path, "/") ?? return
+    let parent: str = if at == 0 { "/" } else { path[0..at].clone() }
+    let above = try { std.os.DirFd.open_dir(parent)? } catch { std.os.Errno { .. } => return }
+    try { above.remove_tree_at_bytes(std.bytes.of_str(path[at + 1..path.len()]))? } catch { std.os.Errno { .. } => {} }
+    above.close_quiet()
+}

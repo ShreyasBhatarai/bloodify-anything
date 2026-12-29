@@ -1,0 +1,125 @@
+namespace bloodify.outcome
+
+// The result of a check, as kept in .bloodify/last-check.json.
+
+pub struct Counts {
+    recorded: i64 = 0, recorded_failed: i64 = 0, varied: i64 = 0, varied_failed: i64 = 0, varied_unstable: i64 = 0,
+    unfinished: i64 = 0, crashed: i64 = 0,
+}
+
+pub struct Failure {
+    kind: Vec<u32>, count: i64, id: str, case: bloodify.cases.Case, original: bloodify.cases.Answer, port: bloodify.cases.Answer, title: str,
+}
+
+pub struct Unstable { id: str, why: str }
+
+/// Which kinds of input and output the cases used.
+pub struct Used { stdin: bool = false, input_files: bool = false, stderr: bool = false, files_written: bool = false }
+
+/// `stopped` is empty if the check never got that far, and `error` if it worked.
+pub struct Outcome {
+    counts: Counts, failures: Vec<Failure>, unstable: Vec<Unstable>, exit_codes: Vec<i64>, shapes: Vec<Vec<u32>>,
+    used: Used, stopped: str, error: str, seconds: str, seed: str,
+}
+
+/// A text, or "" for null.
+fn text_or_none(v: bloodify.json.Value, name: str) -> str fails { bloodify.cases.Damaged } {
+    if bloodify.cases.field(v, name)? is .Null { return "" }
+    bloodify.text.show(bloodify.cases.text_field(v, name)?)
+}
+
+fn number_text(v: bloodify.json.Value, name: str) -> str fails { bloodify.cases.Damaged } {
+    match bloodify.cases.field(v, name)? {
+        .Int { digits } => digits.clone(),
+        .Float { value } => bloodify.json.float_text(value),
+        _ => fail bloodify.cases.Damaged { why: "'$name' is not a number" },
+    }
+}
+
+fn failure_from(v: bloodify.json.Value) -> Failure fails { bloodify.cases.Damaged } {
+    Failure {
+        kind: bloodify.cases.text_field(v, "kind")?, count: bloodify.cases.int_field(v, "count")?, id: text_or_none(v, "id")?,
+        case: bloodify.cases.from_json(bloodify.cases.field(v, "case")?)?,
+        original: bloodify.cases.answer_from(bloodify.cases.field(v, "original")?)?,
+        port: bloodify.cases.answer_from(bloodify.cases.field(v, "port")?)?, title: text_or_none(v, "title")?,
+    }
+}
+
+pub fn from_json(v: bloodify.json.Value) -> Outcome fails { bloodify.cases.Damaged } {
+    let n = bloodify.cases.field(v, "counts")?
+    let u = bloodify.cases.field(v, "used")?
+    let out = Outcome {
+        counts: Counts {
+            recorded: bloodify.cases.int_field(n, "recorded")?, recorded_failed: bloodify.cases.int_field(n, "recorded_failed")?,
+            varied: bloodify.cases.int_field(n, "varied")?, varied_failed: bloodify.cases.int_field(n, "varied_failed")?,
+            varied_unstable: bloodify.cases.int_field(n, "varied_unstable")?,
+            unfinished: bloodify.cases.int_field(n, "unfinished")?, crashed: bloodify.cases.int_field(n, "crashed")?,
+        },
+        failures: [], unstable: [], exit_codes: [], shapes: [],
+        used: Used {
+            stdin: bloodify.cases.bool_field(u, "stdin")?, input_files: bloodify.cases.bool_field(u, "input files")?,
+            stderr: bloodify.cases.bool_field(u, "stderr")?, files_written: bloodify.cases.bool_field(u, "files written")?,
+        },
+        stopped: text_or_none(v, "stopped")?, error: text_or_none(v, "error")?,
+        seconds: number_text(v, "seconds")?, seed: number_text(v, "seed")?,
+    }
+    for f in bloodify.cases.list_field(v, "failures")? { out.failures.push(failure_from(f)?) }
+    for x in bloodify.cases.list_field(v, "unstable")? {
+        out.unstable.push(Unstable { id: text_or_none(x, "id")?, why: text_or_none(x, "why")? })
+    }
+    for c in bloodify.cases.list_field(v, "exit_codes")? {
+        let n: Option<i64> = if c is .Int { digits } { try std.num.parse_i64(digits) } else { .None }
+        let .Some(n) = n else { fail bloodify.cases.Damaged { why: "'exit_codes' is not a list of whole numbers" } }
+        out.exit_codes.push(n)
+    }
+    for s in bloodify.cases.list_field(v, "shapes")? {
+        if s is .Text { value } { out.shapes.push(value.clone()) } else { fail bloodify.cases.Damaged { why: "'shapes' is not a list of texts" } }
+    }
+    out
+}
+
+// Writing.
+
+fn text(s: str) -> bloodify.json.Value { bloodify.json.Value.Text { value: bloodify.text.of(s) } }
+
+fn int(n: i64) -> bloodify.json.Value { bloodify.json.Value.Int { digits: "$n" } }
+
+/// Null for "".
+fn some_text(s: str) -> bloodify.json.Value { if s.is_empty() { bloodify.json.Value.Null } else { text(s) } }
+
+pub fn object(names: [str], values: Vec<bloodify.json.Value>) -> bloodify.json.Value {
+    let members: Vec<bloodify.json.Member> = []
+    for i in 0..names.len() { members.push(bloodify.json.Member { key: bloodify.text.of(names[i]), value: values[i].clone() }) }
+    bloodify.json.Value.Object { members }
+}
+
+fn list<T>(items: Vec<T>, f: |T| -> bloodify.json.Value) -> bloodify.json.Value {
+    let out: Vec<bloodify.json.Value> = []
+    for i in 0..items.len() { out.push(f(items[i])) }
+    bloodify.json.Value.List { items: out }
+}
+
+/// `port_sha256` and `cases`, the keys of all recorded cases, tell later whether the result is still true.
+pub fn to_json(o: Outcome, port_sha256: str, cases: Vec<str>) -> bloodify.json.Value {
+    let n = o.counts
+    let u = o.used
+    object(["counts", "failures", "unstable", "exit_codes", "shapes", "used", "stopped", "error", "seconds", "seed", "port_sha256", "cases"], [
+        object(["recorded", "recorded_failed", "varied", "varied_failed", "varied_unstable", "unfinished", "crashed"], [
+            int(n.recorded), int(n.recorded_failed), int(n.varied), int(n.varied_failed), int(n.varied_unstable),
+            int(n.unfinished), int(n.crashed),
+        ]),
+        list(o.failures, |f| object(["kind", "count", "id", "case", "original", "port", "title"], [
+            bloodify.json.Value.Text { value: f.kind.clone() }, int(f.count), some_text(f.id), bloodify.cases.to_json(f.case),
+            bloodify.cases.answer_value(f.original), bloodify.cases.answer_value(f.port), text(f.title),
+        ])),
+        list(o.unstable, |x| object(["id", "why"], [text(x.id), text(x.why)])),
+        list(o.exit_codes, |c| int(c)),
+        list(o.shapes, |s| bloodify.json.Value.Text { value: s.clone() }),
+        object(["stdin", "input files", "stderr", "files written"], [
+            bloodify.json.Value.Bool { value: u.stdin }, bloodify.json.Value.Bool { value: u.input_files },
+            bloodify.json.Value.Bool { value: u.stderr }, bloodify.json.Value.Bool { value: u.files_written },
+        ]),
+        some_text(o.stopped), some_text(o.error), bloodify.json.Value.Float { value: std.num.parse_f64(o.seconds) ?? 0.0 },
+        bloodify.json.Value.Int { digits: o.seed.clone() }, text(port_sha256), list(cases, |c| text(c)),
+    ])
+}

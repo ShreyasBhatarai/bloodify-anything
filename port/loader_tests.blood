@@ -1,0 +1,12 @@
+namespace bloodify.loader
+
+test "reads the lines of objdump" {
+    let .Some(i) = instruction("    1102:\t0f 85 78 00 00 00 \tjne    1180 <f>") else { assert false; return }
+    assert i.address == 0x1102 && i.name == "jne" && i.operands == "1180 <f>"
+    assert i.code == [0x0f, 0x85, 0x78, 0, 0, 0]
+    assert target(i.operands) == .Some(0x1180)
+    let .Some(more) = instruction("    1109:\t00 00 00 ") else { assert false; return }
+    assert more.name == "" && more.code.len() == 3
+    assert instruction("0000000000001100 <f>:") is .None
+    assert target("*%rax") is .None
+}

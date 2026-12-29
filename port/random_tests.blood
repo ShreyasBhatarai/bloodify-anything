@@ -1,0 +1,12 @@
+namespace bloodify.random
+
+test "draws what Python draws" {
+    let r = Random.new(std.bigint.BigInt.from_u64(7))
+    assert r.unit() == 0.32383276483316237 && r.below(10) == 2
+    assert r.weighted([6, 3, 1]) == 0 && r.unit() == 0.04828642362681235
+}
+
+test "a seed can have any size and sign" {
+    let r = Random.new(std.bigint.BigInt.from_u64(10).pow(30).neg())
+    assert r.unit() == 0.9341508484568806
+}

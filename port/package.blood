@@ -1,0 +1,5 @@
+Package {
+    name: "bloodify"
+    entry: "bloodify.main.main"
+    ffi: Ffi { symbols: ["chmod", "kill", "readlink", "signal"] }
+}

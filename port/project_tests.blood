@@ -1,0 +1,33 @@
+namespace bloodify.project
+
+fn case(stdin: str) -> bloodify.cases.Case { bloodify.cases.Case { args: [[0xdcff]], stdin: bloodify.cases.b64(std.bytes.of_str(stdin)) } }
+
+test "cases keep their ids" {
+    provide { std.sys.MemFs } {
+        let p = Project.open("/p")?
+        assert p.cases.is_empty() && p.add(case("a"))? == "c1" && p.add(case("b"))? == "c2"
+        let again = case("a")
+        again.unstable = .Some(true)
+        assert p.add(move again)? == "c1"
+        p.set("port", bloodify.json.Value.Null)
+        p.save_config()?
+        let q = Project.open("/p")?
+        assert q.cases.len() == 2 && q.cases[0].unstable is .Some(true) && q.cases[1].id == "c2"
+        assert q.cases[0].args == [[0xdcffu32]]
+        assert std.sys.Fs.read_text("/p/.bloodify/config.json")? == "{\n \"port\": null\n}\n"
+    }
+}
+
+test "refuses files outside the project" {
+    for name in ["", "/a", "a/../b", ".."] {
+        let files: Vec<bloodify.cases.File> = [bloodify.cases.File { name: bloodify.text.of(name), data: "" }]
+        assert (try bloodify.cases.make([], "", files)) is .Err(_)
+    }
+    assert (try bloodify.cases.make([[0]], "", [])) is .Err(_)
+}
+
+test "python -m" {
+    let cases = [("python3 -m x", true), ("python -um x", true), ("/a/python3.9 -W i -mx", true), ("python3 a.py -m x", false),
+        ("python3 -c m", false), ("pythonx -m a", false), ("node -m", false), ("python3 -X m a", false)]
+    for c in cases { assert bloodify.original.runs_module(bloodify.shell.split(bloodify.text.of(c.0))?) == c.1 }
+}

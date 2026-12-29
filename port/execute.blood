@@ -1,0 +1,127 @@
+namespace bloodify.execute
+
+// Runs one program once.
+
+/// Bytes kept per stream, and per file.
+pub const CAP: u64 = 4 * 1024 * 1024
+
+const MS: u64 = 1_000_000
+
+pub struct Ran { code: i64 = 0, out: std.bytes.Bytes, err: std.bytes.Bytes, timed_out: bool = false, truncated: bool = false }
+
+/// The programs that run now, as process ids.
+pub struct Running { pids: Vec<u32> }
+
+/// The first argument of the port itself when it is a relay, see `command`.
+pub const RELAY: str = "--relay"
+
+/// The command that runs `argv` in `cwd`. Blood can only read the output of a program whose arguments are UTF-8. For
+/// other ones the port starts itself, which starts the program with the exact bytes and with its own streams. If that
+/// fails, the relay writes the reason to `trouble`.
+fn command(argv: Vec<std.bytes.Bytes>, cwd: str, trouble: str) -> std.sys.Command
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<str> = []
+    for a in argv { if (try std.text.from_utf8_slice(a.view_of())) is .Ok(s) { words.push(s) } }
+    if words.len() < argv.len() {
+        words = [std.sys.Process.self_path()?, RELAY.clone(), trouble.clone()]
+        for a in argv { words.push(std.enc.hex_str(a.view_of())) }
+    }
+    let cmd = std.sys.argv_command(words)
+    cmd.cwd = cwd.clone()
+    cmd
+}
+
+/// The other end of `command`: `args` are what follows `RELAY`. Returns the exit code of the program.
+pub fn relay(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, bloodify.posix.Libc }
+    fails { std.sys.IoError, std.Malformed } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in args[1..args.len()] { argv.push(std.bytes.Bytes.from_vec(std.enc.hex_decode_vec(a)?)) }
+    let shown = bloodify.posix.quoted(argv[0].view_of())
+    let same = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let ended = try { std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), same)? } catch {
+        e => {
+            std.sys.Fs.write(args[0], bloodify.posix.failed(e, shown).why.into_bytes().into_vec())?
+            return 1
+        },
+    }
+    match ended {
+        .Code { code } => code,
+        .Signal { number } => { bloodify.posix.die_by(number); 128 + number },
+        .Unknown => 1,
+    }
+}
+
+fn code_of(e: std.sys.Exit) -> i64 {
+    match e { .Code { code } => code.to_i64(), .Signal { number } => -number.to_i64(), .Unknown => 0 }
+}
+
+/// Runs `argv` in `cwd` with `data` as its stdin, for at most `timeout` nanoseconds. Afterwards nothing that it
+/// started still runs. `trouble` is a path outside of `cwd` that does not exist.
+pub fn execute(argv: Vec<std.bytes.Bytes>, data: [u8], cwd: str, trouble: str, timeout: u64, running: std.sync.Mutex<Running>)
+    -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, bloodify.posix.Libc } fails { bloodify.posix.Failed } {
+    let shown = bloodify.posix.quoted(argv[0].view_of())
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true,
+    }
+    // Under the lock, so that a worker that is told to stop knows every program.
+    let started: Result<std.sys.IoChild, std.sys.IoError> = running.with { mut r =>
+        try {
+            let c = std.sys.spawn_io(command(argv, cwd, trouble)?, options)?
+            r.pids.push(c.pid())
+            .Ok(c)
+        } catch { e => .Err(e) }
+    }
+    let c = match started { .Ok(c) => c, .Err(e) => fail bloodify.posix.failed(e, shown) }
+    let pid = c.pid()
+    let end = std.sys.Clock.now() + timeout
+    let r = Ran { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    let sent: u64 = 0
+    let feeding = true
+    let out_open = true
+    let err_open = true
+    let wait = MS  // grows while nothing happens
+    while (out_open || err_open) && !r.truncated {
+        let now = std.sys.Clock.now()
+        if now >= end { r.timed_out = true; break }
+        let before = sent + r.out.len() + r.err.len()
+        if feeding {
+            if sent < data.len() {
+                sent += try { c.write_some(data[sent..std.num.min(sent + 65536, data.len())])? } catch {
+                    std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { data.len() - sent },
+                }
+            }
+            if sent >= data.len() { c.close_stdin(); feeding = false }
+        }
+        let pause = std.num.min(end - now, wait)
+        if out_open {
+            out_open = try { c.read_stdout_within(mut r.out, pause)? > 0 } catch {
+                std.sys.IoError { kind, .. } => kind is .TimedOut,
+            }
+        }
+        if err_open {
+            err_open = try { c.read_stderr_within(mut r.err, if out_open { 0 } else { pause })? > 0 } catch {
+                std.sys.IoError { kind, .. } => kind is .TimedOut,
+            }
+        }
+        r.truncated = r.out.len() > CAP || r.err.len() > CAP
+        wait = if sent + r.out.len() + r.err.len() > before { MS } else { std.num.min(wait * 2, 32 * MS) }
+    }
+    let ended: Option<std.sys.Exit> = .None
+    if !r.truncated && !r.timed_out {
+        let now = std.sys.Clock.now()
+        ended = c.wait_within(if end > now + 10 * MS { end - now } else { 10 * MS }) ?? .None
+        r.timed_out = ended is .None
+    }
+    bloodify.posix.kill_group(pid)
+    if ended is .None { ended = c.wait_within(5_000 * MS) ?? .None }
+    running.with { mut r => r.pids.retain(|p| p != pid) }
+    c.abort()
+    r.code = code_of(ended ?? .Unknown)
+    r.out.truncate(CAP)
+    r.err.truncate(CAP)
+    let why = std.sys.Fs.read_text(trouble) ?? ""
+    if why.len() > 0 { fail bloodify.posix.Failed { why } }
+    r
+}

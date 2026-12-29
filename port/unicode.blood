@@ -1,0 +1,133 @@
+namespace bloodify.unicode
+
+/// Whether an odd number of edges are at or below the character. The tables are in unicode_tables.blood.
+fn member(edges: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = edges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if edges[mid] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    lo % 2 == 1
+}
+
+pub fn is_alnum(c: u32) -> bool {
+    if c < 128 { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+    member(ALNUM, c)
+}
+
+pub fn is_alpha(c: u32) -> bool {
+    if c < 128 { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+    member(ALNUM, c) && !member(NUMBERS, c)
+}
+
+/// \d in a Python pattern
+pub fn is_decimal(c: u32) -> bool { if c < 128 { c >= 48 && c <= 57 } else { member(DECIMALS, c) } }
+
+/// \w in a Python pattern
+pub fn is_word(c: u32) -> bool { c == 95 || is_alnum(c) }
+
+pub fn is_printable(c: u32) -> bool { member(PRINTABLE, c) }
+
+/// \s in a Python pattern, and what strip() removes
+pub fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 0x1c && c <= 0x20) || c == 0x85 || c == 0xa0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// The one character that `c` becomes. `runs` holds first, last, step and change for each run.
+fn mapped(runs: [i64], c: u32) -> u32 {
+    let x = c.to_i64()
+    let lo: u64 = 0
+    let hi = runs.len() / 4
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if runs[mid * 4] <= x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return c }
+    let at = (lo - 1) * 4
+    if x <= runs[at + 1] && (x - runs[at]) % runs[at + 2] == 0 { return (x + runs[at + 3]).to_u32() }
+    c
+}
+
+fn push_form(mut out: Vec<u32>, forms: Vec<(u32, str)>, c: u32) -> bool {
+    for f in forms {
+        if f.0 == c {
+            for x: u32 in f.1.chars() { out.push(x) }
+            return true
+        }
+    }
+    false
+}
+
+fn push_upper(mut out: Vec<u32>, c: u32) {
+    if c < 128 || !push_form(mut out, wide_upper(), c) { out.push(mapped(UPPER, c)) }
+}
+
+/// Whether the capital sigma at `i` ends a word.
+fn ends_word(t: [u32], i: u64) -> bool {
+    let before = i
+    while before > 0 && member(IGNORABLE, t[before - 1]) { before -= 1 }
+    if before == 0 || !member(CASED, t[before - 1]) { return false }
+    let after = i + 1
+    while after < t.len() && member(IGNORABLE, t[after]) { after += 1 }
+    after == t.len() || !member(CASED, t[after])
+}
+
+fn push_lower(mut out: Vec<u32>, t: [u32], i: u64) {
+    if t[i] == 0x3a3 {
+        out.push(if ends_word(t, i) { 0x3c2 } else { 0x3c3 })
+    } else if t[i] == 0x130 {
+        out.push(0x69)
+        out.push(0x307)
+    } else {
+        out.push(mapped(LOWER, t[i]))
+    }
+}
+
+/// s.upper()
+pub fn upper(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in t { push_upper(mut out, c) }
+    out
+}
+
+/// s.lower()
+pub fn lower(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..t.len() { push_lower(mut out, t, i) }
+    out
+}
+
+/// s.title()
+pub fn title(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let inside = false
+    for i in 0..t.len() {
+        if inside {
+            push_lower(mut out, t, i)
+        } else if t[i] < 128 || !push_form(mut out, title_forms(), t[i]) {
+            push_upper(mut out, t[i])
+        }
+        inside = member(CASED, t[i])
+    }
+    out
+}
+
+/// s.swapcase()
+pub fn swap_case(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..t.len() {
+        let c = t[i]
+        let capital: Vec<u32> = []
+        push_upper(mut capital, c)
+        if c != 0x130 && mapped(LOWER, c) == c {
+            for x in capital { out.push(x) }
+        } else if capital.len() == 1 && capital[0] == c {
+            push_lower(mut out, t, i)
+        } else {
+            out.push(c)  // has both forms: a title case letter such as U+01C5, which Python leaves alone
+        }
+    }
+    out
+}

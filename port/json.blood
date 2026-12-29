@@ -1,0 +1,344 @@
+namespace bloodify.json
+
+// JSON as Python's json module reads and writes it. std.json cannot be used: it has no way to hold a
+// lone surrogate such as "\udcff", which is how a byte that is not UTF-8 is stored in a case.
+
+pub struct Member { key: Vec<u32>, value: Value }
+
+pub enum Value {
+    Null
+    Bool { value: bool }
+    Int { digits: str }
+    Float { value: f64 }
+    Text { value: Vec<u32> }
+    List { items: Vec<Value> }
+    Object { members: Vec<Member> }
+}
+
+/// `why` is the text of the original's exception.
+pub struct Bad { why: str }
+
+struct Reader { text: Vec<u32>, at: u64, depth: u64 }
+
+const MAX_DEPTH: u64 = 1000
+
+fn bad(r: Reader, why: str, at: u64) -> Bad {
+    let line: u64 = 1
+    let column = at + 1
+    for i in 0..std.num.min(at, r.text.len()) {
+        if r.text[i] == 10 { line += 1; column = at - i }
+    }
+    Bad { why: "$why: line $line column $column (char $at)" }
+}
+
+fn is(r: Reader, c: u32) -> bool { r.at < r.text.len() && r.text[r.at] == c }
+
+fn skip_space(mut r: Reader) {
+    while is(r, 32) || is(r, 10) || is(r, 13) || is(r, 9) { r.at += 1 }
+}
+
+fn take_word(mut r: Reader, word: str) -> bool {
+    let end = r.at + word.len()
+    if end > r.text.len() { return false }
+    for i in 0..word.len() { if r.text[r.at + i] != word.byte(i).to_u32() { return false } }
+    r.at = end
+    true
+}
+
+fn is_digit(r: Reader, at: u64) -> bool { at < r.text.len() && r.text[at] >= 48 && r.text[at] <= 57 }
+
+fn number(mut r: Reader) -> Option<Value> fails { Bad } {
+    let from = r.at
+    let end = if is(r, 45) { from + 1 } else { from }
+    if !is_digit(r, end) { return .None }
+    let digits_from = end
+    if r.text[end] == 48 { end += 1 } else { while is_digit(r, end) { end += 1 } }
+    let digits = end - digits_from
+    let whole = true
+    if end < r.text.len() && r.text[end] == 46 && is_digit(r, end + 1) {
+        whole = false
+        end += 1
+        while is_digit(r, end) { end += 1 }
+    }
+    if end < r.text.len() && (r.text[end] == 101 || r.text[end] == 69) {
+        let e = end + 1
+        if e < r.text.len() && (r.text[e] == 43 || r.text[e] == 45) { e += 1 }
+        if is_digit(r, e) {
+            whole = false
+            end = e
+            while is_digit(r, end) { end += 1 }
+        }
+    }
+    let text = bloodify.text.show(r.text.view_of()[from..end])
+    r.at = end
+    if !whole { return .Some(Value.Float { value: std.num.parse_f64(text) ?? 0.0 }) }
+    if digits > 4300 {
+        fail Bad {
+            why: "Exceeds the limit (4300 digits) for integer string conversion: value has $digits digits; use sys.set_int_max_str_digits() to increase the limit",
+        }
+    }
+    .Some(Value.Int { digits: if text == "-0" { "0" } else { text } })
+}
+
+fn hex_digit(c: u32) -> Option<u32> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    if c >= 65 && c <= 70 { return .Some(c - 55) }
+    .None
+}
+
+fn four_hex(r: Reader, at: u64) -> Option<u32> {
+    let c: u32 = 0
+    for i in at..at + 4 {
+        let .Some(d) = hex_digit(r.text[i]) else { return .None }
+        c = c * 16 + d
+    }
+    .Some(c)
+}
+
+/// Reads \uXXXX with `r.at` on the first digit. Two halves of a pair become one character.
+fn escape_code(mut r: Reader) -> u32 fails { Bad } {
+    let at = r.at
+    if at + 4 > r.text.len() { fail bad(r, "Invalid \\uXXXX escape", at - 1) }
+    let .Some(c) = four_hex(r, at) else { fail bad(r, "Invalid \\uXXXX escape", at - 1) }
+    r.at = at + 4
+    if c < 0xd800 || c > 0xdbff || at + 10 >= r.text.len() || r.text[at + 4] != 92 || r.text[at + 5] != 117 { return c }
+    let .Some(low) = four_hex(r, at + 6) else { fail bad(r, "Invalid \\uXXXX escape", at + 5) }
+    if low < 0xdc00 || low > 0xdfff { return c }
+    r.at = at + 10
+    0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+}
+
+/// Reads a string with `r.at` on its first quote.
+fn string(mut r: Reader) -> Vec<u32> fails { Bad } {
+    let begin = r.at
+    let out: Vec<u32> = []
+    r.at += 1
+    while r.at < r.text.len() {
+        let c = r.text[r.at]
+        r.at += 1
+        if c == 34 { return out }
+        if c < 32 { fail bad(r, "Invalid control character at", r.at - 1) }
+        if c != 92 { out.push(c); continue }
+        if r.at == r.text.len() { break }
+        let e = r.text[r.at]
+        r.at += 1
+        match e {
+            34 | 92 | 47 => out.push(e),
+            98 => out.push(8),
+            102 => out.push(12),
+            110 => out.push(10),
+            114 => out.push(13),
+            116 => out.push(9),
+            117 => out.push(escape_code(mut r)?),
+            _ => fail bad(r, "Invalid \\escape", r.at - 2),
+        }
+    }
+    fail bad(r, "Unterminated string starting at", begin)
+}
+
+/// Goes past a comma, or the end of a list or object: answers whether another item follows.
+fn more(mut r: Reader, close: u32, what: str) -> bool fails { Bad } {
+    skip_space(mut r)
+    if is(r, close) { r.at += 1; return false }
+    if !is(r, 44) { fail bad(r, "Expecting ',' delimiter", r.at) }
+    let comma = r.at
+    r.at += 1
+    skip_space(mut r)
+    if is(r, close) { fail bad(r, "Illegal trailing comma before end of $what", comma) }
+    true
+}
+
+fn list(mut r: Reader) -> Value fails { Bad } {
+    let items: Vec<Value> = []
+    r.at += 1
+    skip_space(mut r)
+    if is(r, 93) { r.at += 1; return Value.List { items } }
+    items.push(value(mut r)?)
+    while more(mut r, 93, "array")? { items.push(value(mut r)?) }
+    Value.List { items }
+}
+
+/// Python's dict: a key that comes again replaces the value and keeps its place.
+pub fn put(mut members: Vec<Member>, move key: Vec<u32>, move value: Value) {
+    for i in 0..members.len() {
+        if members[i].key == key { members[i].value = move value; return }
+    }
+    members.push(Member { key: move key, value: move value })
+}
+
+fn member(mut r: Reader) -> Member fails { Bad } {
+    if !is(r, 34) { fail bad(r, "Expecting property name enclosed in double quotes", r.at) }
+    let key = string(mut r)?
+    skip_space(mut r)
+    if !is(r, 58) { fail bad(r, "Expecting ':' delimiter", r.at) }
+    r.at += 1
+    skip_space(mut r)
+    Member { key, value: value(mut r)? }
+}
+
+fn object(mut r: Reader) -> Value fails { Bad } {
+    let members: Vec<Member> = []
+    r.at += 1
+    skip_space(mut r)
+    if is(r, 125) { r.at += 1; return Value.Object { members } }
+    let going = true
+    while going {
+        let Member { key, value } = member(mut r)?
+        put(mut members, move key, move value)
+        going = more(mut r, 125, "object")?
+    }
+    Value.Object { members }
+}
+
+fn value(mut r: Reader) -> Value fails { Bad } {
+    if r.at < r.text.len() {
+        let c = r.text[r.at]
+        if c == 34 { return Value.Text { value: string(mut r)? } }
+        if c == 91 || c == 123 {
+            if r.depth == MAX_DEPTH { fail Bad { why: "nested too deeply" } }
+            r.depth += 1
+            let v = if c == 91 { list(mut r)? } else { object(mut r)? }
+            r.depth -= 1
+            return v
+        }
+        if take_word(mut r, "null") { return .Null }
+        if take_word(mut r, "true") { return Value.Bool { value: true } }
+        if take_word(mut r, "false") { return Value.Bool { value: false } }
+        if take_word(mut r, "NaN") { return Value.Float { value: std.f64.NAN } }
+        if take_word(mut r, "Infinity") { return Value.Float { value: std.f64.INFINITY } }
+        if take_word(mut r, "-Infinity") { return Value.Float { value: 0.0 - std.f64.INFINITY } }
+        if number(mut r)? is .Some(v) { return v.clone() }
+    }
+    fail bad(r, "Expecting value", r.at)
+}
+
+/// json.loads(text)
+pub fn parse(text: Vec<u32>) -> Value fails { Bad } {
+    let r = Reader { text: text.clone(), at: 0, depth: 0 }
+    if is(r, 0xfeff) { fail bad(r, "Unexpected UTF-8 BOM (decode using utf-8-sig)", 0) }
+    skip_space(mut r)
+    let v = value(mut r)?
+    skip_space(mut r)
+    if r.at < r.text.len() { fail bad(r, "Extra data", r.at) }
+    v
+}
+
+fn push_unit(mut out: str, c: u32) {
+    out.push("\\u")
+    for shift in [12u32, 8, 4, 0] { out.push_byte(std.enc.hex_digit_lower(((c >> shift) & 15).to_u64())) }
+}
+
+fn push_string(mut out: str, t: [u32]) {
+    out.push("\"")
+    for c in t {
+        match c {
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            10 => out.push("\\n"),
+            13 => out.push("\\r"),
+            9 => out.push("\\t"),
+            8 => out.push("\\b"),
+            12 => out.push("\\f"),
+            _ => if c >= 32 && c < 127 {
+                out.push_scalar(c)
+            } else if c < 0x10000 {
+                push_unit(mut out, c)
+            } else {
+                push_unit(mut out, 0xd800 + ((c - 0x10000) >> 10))
+                push_unit(mut out, 0xdc00 + ((c - 0x10000) & 0x3ff))
+            },
+        }
+    }
+    out.push("\"")
+}
+
+/// repr(x): the shortest digits that give the same number, in Python's layout.
+pub fn float_text(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x == 0.0 - std.f64.INFINITY { return "-Infinity" }
+    let shown = "$x"
+    let sign = if shown.starts_with("-") { "-" } else { "" }
+    let body = shown[sign.len()..shown.len()].clone()
+    let e = body.find("e") ?? body.len()
+    let point = if e < body.len() { std.num.parse_i64(body[e + 1..body.len()]) ?? 0 } else { 0 }
+    let mantissa = body[0..e].clone()
+    let dot = mantissa.find(".") ?? mantissa.len()
+    point += dot.to_i64()
+    let digits = mantissa.replace(".", "")
+    // The value is 0.DIGITS times ten to the power `point`. Zeros at either end carry no information.
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == 48 { from += 1; point -= 1 }
+    let to = digits.len()
+    while to > from + 1 && digits.byte(to - 1) == 48 { to -= 1 }
+    digits = digits[from..to].clone()
+    if digits == "0" { return "${sign}0.0" }
+    let n = digits.len().to_i64()
+    if point > 16 || point < -3 {
+        let rest = if n > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        let power = if point > 0 { point - 1 } else { 1 - point }
+        let zero = if power < 10 { "0" } else { "" }
+        return "$sign${digits[0..1]}${rest}e${if point > 0 { "+" } else { "-" }}$zero$power"
+    }
+    if point <= 0 { return "${sign}0.${std.text.repeat("0", (0 - point).to_u64())}$digits" }
+    if point >= n { return "$sign$digits${std.text.repeat("0", (point - n).to_u64())}.0" }
+    let at = point.to_u64()
+    "$sign${digits[0..at]}.${digits[at..digits.len()]}"
+}
+
+/// How `dump` lays out its text. `indent` is the number of spaces, or none for one line.
+pub struct Layout { indent: Option<u64> = .None, sort_keys: bool = false }
+
+fn new_line(mut out: str, layout: Layout, depth: u64) {
+    if layout.indent is .Some(n) {
+        out.push("\n")
+        out.push(std.text.repeat(" ", n * depth))
+    }
+}
+
+fn push_value(mut out: str, v: Value, layout: Layout, depth: u64) {
+    let comma = if layout.indent is .None { ", " } else { "," }
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Int { digits } => out.push(digits),
+        .Float { value } => out.push(float_text(value)),
+        .Text { value } => push_string(mut out, value),
+        .List { items } => {
+            if items.is_empty() { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(comma) }
+                new_line(mut out, layout, depth + 1)
+                push_value(mut out, items[i], layout, depth + 1)
+            }
+            new_line(mut out, layout, depth)
+            out.push("]")
+        }
+        .Object { members } => {
+            if members.is_empty() { out.push("{}"); return }
+            let order: Vec<u64> = [i for i in 0..members.len()]
+            if layout.sort_keys {
+                order.sort_by({ (a: u64, b: u64) -> Ordering => bloodify.text.compare(members[a].key, members[b].key) })
+            }
+            out.push("{")
+            for i in 0..order.len() {
+                if i > 0 { out.push(comma) }
+                new_line(mut out, layout, depth + 1)
+                push_string(mut out, members[order[i]].key)
+                out.push(": ")
+                push_value(mut out, members[order[i]].value, layout, depth + 1)
+            }
+            new_line(mut out, layout, depth)
+            out.push("}")
+        }
+    }
+}
+
+/// json.dumps(v, ...)
+pub fn dump(v: Value, layout: Layout) -> str {
+    let out = ""
+    push_value(mut out, v, layout, 0)
+    out
+}

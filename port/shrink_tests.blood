@@ -1,0 +1,11 @@
+namespace bloodify.shrink
+
+test "keeps only what is needed" {
+    let c = bloodify.cases.Case { args: [], stdin: bloodify.cases.b64(std.bytes.of_str("one 22\n\"Bolt, x\",5\nlast\n")) }
+    provide { std.sys.Clock.Fixed } {
+        let small = shrink<std.sys.IoError>(c, [], 1, 2, { trials => [
+            bloodify.text.contains(bloodify.cases.text(t.stdin), bloodify.text.of("Bolt")) for t in trials
+        ] })
+        assert bloodify.cases.text(small.stdin) == bloodify.text.of("Bolt")
+    }
+}

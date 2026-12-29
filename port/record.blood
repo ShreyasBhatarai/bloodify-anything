@@ -1,0 +1,214 @@
+namespace bloodify.record
+
+// Stores what the original does with one input, or with many from a file.
+
+fn os_path(path: Vec<u32>) -> std.path.OsPath fails { bloodify.cases.Usage } {
+    let .Some(b) = bloodify.text.encode(path) else {
+        fail bloodify.cases.Usage { why: "cannot read ${bloodify.text.show(path)}: the name is not UTF-8" }
+    }
+    std.path.OsPath.from_bytes(b.view_of())
+}
+
+pub fn read_file(path: Vec<u32>) -> Vec<u8> needs { std.sys.Fs } fails { bloodify.cases.Usage } {
+    let into = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into_os(os_path(path)?, mut into)? } catch {
+        std.sys.IoError { kind, .. } => fail bloodify.cases.Usage { why: "cannot read ${bloodify.text.show(path)}: ${kind.message()}" },
+        _ => ?,
+    }
+    into.into_vec()
+}
+
+pub fn is_file(path: Vec<u32>) -> bool needs { std.sys.Fs } {
+    let p = os_path(path) ?? return false
+    if (try std.sys.Fs.stat_follow_os(p)) is .Ok(s) { s.kind is .File } else { false }
+}
+
+/// os.path.join
+pub fn join(root: str, path: Vec<u32>) -> Vec<u32> {
+    if !path.is_empty() && path[0] == '/' { return path.clone() }
+    let slash = if root.ends_with("/") { "" } else { "/" }
+    bloodify.text.concat([bloodify.text.of("$root$slash"), path.clone()])
+}
+
+/// The parts of a path without empty ones and dots; .. removes the one before it.
+fn parts(path: Vec<u32>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for p in bloodify.text.split(path, '/') {
+        if p.is_empty() || p == [46u32] { continue }
+        if p == [46u32, 46] && !out.is_empty() && out[out.len() - 1] != [46u32, 46] { out.truncate(out.len() - 1) } else { out.push(p.clone()) }
+    }
+    out
+}
+
+fn slashed(items: Vec<Vec<u32>>) -> Vec<u32> {
+    if items.is_empty() { return [46] }
+    let out: Vec<u32> = []
+    for i in 0..items.len() {
+        if i > 0 { out.push(47) }
+        out.append_copy(items[i])
+    }
+    out
+}
+
+/// The path as seen from `root`, like os.path.relpath.
+fn relative(root: str, path: Vec<u32>) -> Vec<u32> {
+    let from = parts(bloodify.text.of(root))
+    let to = parts(join(root, path))
+    let same: u64 = 0
+    while same < from.len() && same < to.len() && from[same] == to[same] { same += 1 }
+    let out: Vec<Vec<u32>> = [[46u32, 46].to_vec() for _ in same..from.len()]
+    for i in same..to.len() { out.push(to[i].clone()) }
+    slashed(out)
+}
+
+/// The kind of a JSON value, in the words of Python.
+fn type_name(v: bloodify.json.Value) -> str {
+    match v {
+        .Null => "NoneType", .Bool { .. } => "bool", .Int { .. } => "int", .Float { .. } => "float", .Text { .. } => "str",
+        .List { .. } => "list", .Object { .. } => "dict",
+    }
+}
+
+fn bytes_of(t: Vec<u32>) -> str fails { bloodify.cases.Usage } {
+    if bloodify.cases.untext(t) is .Some(s) { return s }
+    fail bloodify.cases.Usage { why: "${bloodify.text.repr(t)} cannot be written as UTF-8" }
+}
+
+/// One line of an inputs file.
+fn case_from(v: bloodify.json.Value) -> bloodify.cases.Case fails { bloodify.cases.Usage } {
+    let .Object { members } = v else { fail bloodify.cases.Usage { why: "'${type_name(v)}' object has no attribute 'get'" } }
+    let bad = bloodify.cases.Usage { why: "args must be a list of strings, stdin a string, files an object of strings" }
+    let args: Vec<Vec<u32>> = []
+    let stdin: Vec<u32> = []
+    let files: Vec<bloodify.cases.File> = []
+    if bloodify.cases.find(v, "args") is .Some(a) {
+        let .List { items } = a else { fail bad }
+        for x in items { if x is .Text { value } { args.push(value.clone()) } else { fail bad } }
+    }
+    let odd = false
+    if bloodify.cases.find(v, "stdin") is .Some(s) { if s is .Text { value } { stdin = value.clone() } else { odd = true } }
+    if bloodify.cases.find(v, "files") is .Some(f) {
+        let .Object { members } = f else {
+            fail bloodify.cases.Usage { why: "'${type_name(f)}' object has no attribute 'values'" }
+        }
+        if odd { fail bad }
+        for m in members {
+            let .Text { value } = m.value else { fail bad }
+            files.push(bloodify.cases.File { name: m.key.clone(), data: bytes_of(value)? })
+        }
+    }
+    if odd { fail bad }
+    let unknown: Vec<Vec<u32>> = []
+    for m in members {
+        if !["args", "stdin", "files"].any(|k| k == bloodify.text.show(m.key)) { unknown.push(m.key.clone()) }
+    }
+    if !unknown.is_empty() {
+        let names = [bloodify.text.repr(k) for k in bloodify.text.sorted_set(move unknown)]
+        fail bloodify.cases.Usage { why: "unknown keys [${std.text.join(names, ", ")}]" }
+    }
+    bloodify.cases.make(args, bytes_of(stdin)?, files)?
+}
+
+fn read_inputs(path: Vec<u32>) -> Vec<bloodify.cases.Case> needs { std.sys.Fs } fails { bloodify.cases.Usage } {
+    let shown = bloodify.text.show(path)
+    let out: Vec<bloodify.cases.Case> = []
+    let n: u64 = 0
+    for line in bloodify.text.split(bloodify.text.decode(read_file(path)?), 10) {
+        n += 1
+        if line.all(|c| c == ' ' || (c >= 9 && c <= 13)) { continue }
+        let bad = line.find_index(|c| bloodify.text.is_surrogate(c))
+        let case = try {
+            if bad is .Some(i) { fail bloodify.cases.Usage { why: "character ${i + 1} is not UTF-8" } }
+            case_from(bloodify.json.parse(line)?)?
+        } catch {
+            bloodify.cases.Usage { why } => fail bloodify.cases.Usage { why: "$shown line $n: $why" },
+            bloodify.json.Bad { why } => fail bloodify.cases.Usage { why: "$shown line $n: $why" },
+        }
+        out.push(case)
+    }
+    if out.is_empty() { fail bloodify.cases.Usage { why: "$shown has no cases" } }
+    out
+}
+
+/// shlex.quote
+fn shell_quoted(t: Vec<u32>) -> str {
+    let plain = !t.is_empty() && t.all(|c| c < 128 && (bloodify.unicode.is_word(c) || bloodify.text.has(bloodify.text.of("@%+=:,./-"), c)))
+    if plain { return bloodify.text.show(t) }
+    "'${bloodify.text.show(bloodify.text.replace(t, [39], bloodify.text.of("'\"'\"'"), std.u64.MAX))}'"
+}
+
+fn one_case(root: str, a: bloodify.args.Parsed) -> bloodify.cases.Case
+    needs { std.sys.Fs, std.sys.Stdio } fails { bloodify.cases.Usage, std.sys.IoError } {
+    let files: Vec<bloodify.cases.File> = []
+    for path in a.values("--file") {
+        let name = relative(root, path)
+        let data = bloodify.cases.b64(read_file(path)?)
+        files.retain(|f| f.name != name)
+        files.push(bloodify.cases.File { name, data })
+    }
+    let args = try { bloodify.shell.split(a.value("--case") ?? [])? } catch {
+        bloodify.shell.Bad { why } => fail bloodify.cases.Usage { why: "--case: $why" },
+    }
+    for arg in args {
+        let shown = bloodify.text.show(arg)
+        let name = slashed(parts(arg))
+        if !arg.is_empty() && arg[0] == '/' {
+            std.sys.Stdio.write_out("warning: $shown is an absolute path; each case runs in its own folder, so use a relative one with --file\n")?
+        } else if !files.any(|f| f.name == name) && is_file(join(root, arg)) {
+            std.sys.Stdio.write_out("warning: $shown exists here but the case will not have it; add --file ${shell_quoted(arg)}\n")?
+        }
+    }
+    let stdin = if a.some("--stdin") is .Some(path) { bloodify.cases.b64(read_file(path)?) } else { "" }
+    bloodify.cases.make(args, stdin, files)?
+}
+
+/// The first line of what the original printed.
+fn said(a: bloodify.cases.Answer) -> str {
+    let t = bloodify.cases.text(if a.out.is_empty() { a.err.clone() } else { a.out.clone() })
+    let line = bloodify.text.split(t, 10)[0].clone()
+    line.truncate(80)
+    bloodify.text.ascii(line)
+}
+
+fn store(mut p: bloodify.project.Project, cases: Vec<bloodify.cases.Case>, mut side: bloodify.side.Side, signals: std.sys.SignalWatcher)
+    -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, bloodify.posix.Libc }
+    fails { bloodify.side.Broken, std.sys.IoError, bloodify.cases.Damaged } {
+    let bad: u64 = 0
+    for given in cases {
+        let case = given.clone()
+        let first = side.run([case.clone()], signals)?[0].clone()
+        let second = side.run([case.clone()], signals)?[0].clone()
+        let why = if bloodify.kind.unfinished(first) { "ran too long or printed too much" } else if bloodify.kind.same(first, second) { "" }
+            else { "two runs differ" }
+        if why.len() > 0 { bad += 1 }
+        let line = "exit ${first.code}, ${said(first)}${if why.len() > 0 { "  UNSTABLE: $why" } else { "" }}"
+        case.expected = .Some(first)
+        case.unstable = .Some(why.len() > 0)
+        std.sys.Stdio.write_out("${p.add(move case)?}: $line\n")?
+    }
+    bad
+}
+
+pub fn run(root: str, a: bloodify.args.Parsed, signals: std.sys.SignalWatcher)
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.os.Libc,
+        bloodify.posix.Libc,
+    }
+    fails { bloodify.side.Broken, std.sys.IoError, bloodify.cases.Damaged, bloodify.cases.Usage } {
+    let p = bloodify.project.Project.open(root)?
+    let inputs = a.some("--inputs")
+    let cases = if inputs is .Some(path) { read_inputs(path)? } else { [] }
+    if inputs is .None || a.value("--case") is .Some(_) || a.some("--stdin") is .Some(_) || !a.values("--file").is_empty() {
+        cases.push(one_case(root, a)?)
+    }
+    if a.value("--original") is .Some(line) { bloodify.original.set(mut p, line)? }
+    let start = bloodify.side.Start { worker: bloodify.side.host()?, cmd: bloodify.original.argv(p)? }
+    let side = bloodify.side.Side.new("original", start, bloodify.side.jobs())?
+    let bad = try { store(mut p, cases, mut side, signals)? } catch {
+        bloodify.side.Broken.Stopped => { side.close(true); fail bloodify.side.Broken.Stopped },
+        e => { side.close(false); fail e },
+    }
+    side.close(false)
+    let end = if bad > 0 { ", $bad unstable: these prove nothing" } else { "" }
+    std.sys.Stdio.write_out("${cases.len()} case(s) recorded$end\n")?
+}

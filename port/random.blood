@@ -1,0 +1,99 @@
+namespace bloodify.random
+
+// Python's random.Random: the Mersenne Twister, seeded and used the way Python does it, so that a seed
+// gives the same variations here as in the original.
+
+const SIZE: u64 = 624
+const LOW: u64 = 0xffffffff
+
+pub struct Random { state: Vec<u64>, at: u64 }
+
+fn start(seed: u64) -> Vec<u64> {
+    let s: Vec<u64> = [seed & LOW]
+    for i in 1..SIZE {
+        let last = s[i - 1]
+        s.push((1812433253 * (last ^ (last >> 30)) + i) & LOW)
+    }
+    s
+}
+
+/// random.Random(seed). The sign of a seed is ignored, as in Python.
+pub fn Random.new(seed: std.bigint.BigInt) -> Random {
+    let hex = seed.abs().to_str_radix(16)
+    let key: Vec<u64> = []
+    let end = hex.len()
+    while end > 0 {
+        let from = if end > 8 { end - 8 } else { 0 }
+        let part = std.bigint.BigInt.parse_radix(hex[from..end], 16) ?? std.bigint.BigInt.zero()
+        key.push(part.to_u64_wrapping())
+        end = from
+    }
+    let s = start(19650218)
+    let i: u64 = 1
+    let j: u64 = 0
+    for _k in 0..std.num.max(SIZE, key.len()) {
+        let last = s[i - 1]
+        s[i] = ((s[i] ^ (((last ^ (last >> 30)) * 1664525) & LOW)) + key[j] + j) & LOW
+        i += 1
+        j += 1
+        if i == SIZE { s[0] = s[SIZE - 1]; i = 1 }
+        if j == key.len() { j = 0 }
+    }
+    for _k in 1..SIZE {
+        let last = s[i - 1]
+        s[i] = ((s[i] ^ (((last ^ (last >> 30)) * 1566083941) & LOW)) + (LOW + 1) - i) & LOW
+        i += 1
+        if i == SIZE { s[0] = s[SIZE - 1]; i = 1 }
+    }
+    s[0] = 0x80000000
+    Random { state: s, at: SIZE }
+}
+
+fn next(mut r: Random) -> u64 {
+    if r.at == SIZE {
+        for k in 0..SIZE {
+            let y = (r.state[k] & 0x80000000) | (r.state[(k + 1) % SIZE] & 0x7fffffff)
+            let odd: u64 = if y & 1 == 1 { 0x9908b0df } else { 0 }
+            r.state[k] = r.state[(k + 397) % SIZE] ^ (y >> 1) ^ odd
+        }
+        r.at = 0
+    }
+    let y = r.state[r.at]
+    r.at += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c5680)
+    y = y ^ ((y << 15) & 0xefc60000)
+    y ^ (y >> 18)
+}
+
+/// random(): at least 0 and below 1
+pub fn Random.unit(mut r: Random) -> f64 {
+    let a = next(mut r) >> 5
+    let b = next(mut r) >> 6
+    (a * 67108864 + b).to_f64() / 9007199254740992.0
+}
+
+/// randrange(n), and the index that choice() takes from n items. `n` is from 1 to 2^32 - 1.
+pub fn Random.below(mut r: Random, n: u64) -> u64 requires n > 0 && n < 4294967296 {
+    let bits: u64 = 0
+    while n >> bits > 0 { bits += 1 }
+    let x = next(mut r) >> (32 - bits)
+    while x >= n { x = next(mut r) >> (32 - bits) }
+    x
+}
+
+/// The index that choices(items, weights) takes.
+pub fn Random.weighted(mut r: Random, weights: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for w in weights { total += w }
+    let x = r.unit() * total.to_f64()
+    let sum: u64 = 0
+    for i in 0..weights.len() {
+        sum += weights[i]
+        if x < sum.to_f64() { return i }
+    }
+    weights.len() - 1
+}
+
+/// The index that choices(items) takes from n items.
+pub fn Random.any(mut r: Random, n: u64) -> u64 { (r.unit() * n.to_f64()).to_u64() }

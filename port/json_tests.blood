@@ -1,0 +1,29 @@
+namespace bloodify.json
+
+fn again(s: str, layout: Layout) -> str {
+    try { dump(parse(bloodify.text.of(s))?, layout) } catch { Bad { why } => why }
+}
+
+test "reads and writes like Python" {
+    assert again("{\"b\": [1, -0, 2.50],\"a\":\"\\ud83d\\ude00\\udcff/\u{7f}é\"}", Layout { sort_keys: true })
+        == r#"{"a": "\ud83d\ude00\udcff/\u007f\u00e9", "b": [1, 0, 2.5]}"#
+    assert again(r#"{"a": [1, {}], "a": [], "b": {"c": null}}"#, Layout { indent: .Some(1) })
+        == "{\n \"a\": [],\n \"b\": {\n  \"c\": null\n }\n}"
+}
+
+test "writes floats like Python" {
+    assert float_text(1e16) == "1e+16" && float_text(1e15) == "1000000000000000.0" && float_text(1.5e-7) == "1.5e-07"
+    assert float_text(0.0001) == "0.0001" && float_text(0.00001) == "1e-05" && float_text(-0.0) == "-0.0"
+    assert float_text(123.456) == "123.456" && float_text(1e300) == "1e+300"
+}
+
+test "explains errors like Python" {
+    let plain = Layout {}
+    assert again("[1,\n]", plain) == "Illegal trailing comma before end of array: line 1 column 3 (char 2)"
+    assert again("{\"a\"\n 1}", plain) == "Expecting ':' delimiter: line 2 column 2 (char 6)"
+    assert again("\"\\x\"", plain) == "Invalid \\escape: line 1 column 2 (char 1)"
+    assert again("\"\\u0041", plain) == "Unterminated string starting at: line 1 column 1 (char 0)"
+    assert again("\"\\u004", plain) == "Invalid \\uXXXX escape: line 1 column 3 (char 2)"
+    assert again("", plain) == "Expecting value: line 1 column 1 (char 0)"
+    assert again(std.text.repeat("[", 5000), plain) == "nested too deeply"
+}

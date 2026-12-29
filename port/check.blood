@@ -1,0 +1,339 @@
+namespace bloodify.check
+
+// Runs the original and the port on the same inputs: first the recorded ones, then variations of them.
+
+const SECOND: f64 = 1.0e9
+const MAX_KINDS: u64 = 10
+
+/// Largest share of the time spent on shrinking.
+const SHRINK: f64 = 0.3
+
+/// One kind of mismatch and the input that shows it.
+struct Found {
+    kind: Vec<u32>, count: i64, id: str, case: bloodify.cases.Case, original: bloodify.cases.Answer, port: bloodify.cases.Answer,
+    /// The smallest input seen, while it is still to be shrunk.
+    pending: Option<bloodify.cases.Case>,
+}
+
+enum Verdict { Match, Fail { kind: Vec<u32> }, Unstable, Unfinished }
+
+struct Judged { verdict: Verdict, original: bloodify.cases.Answer, port: bloodify.cases.Answer }
+
+struct Check {
+    project: bloodify.project.Project, seconds: f64, end: u64, varier: bloodify.vary.Varier, pair: bloodify.side.Pair, jobs: u64,
+    own_paths: Vec<Vec<u32>>, found: Vec<Found>, counts: bloodify.outcome.Counts, unstable: Vec<bloodify.outcome.Unstable>,
+    codes: Set<i64>, shapes: Vec<Vec<u32>>, used: bloodify.outcome.Used,
+}
+
+fn size(c: bloodify.cases.Case) -> u64 {
+    let n = c.stdin.len()
+    for f in c.files { n += f.data.len() }
+    n
+}
+
+/// Only the input of a case, without what is stored with it.
+fn plain(c: bloodify.cases.Case) -> bloodify.cases.Case {
+    bloodify.cases.Case { args: c.args.clone(), stdin: c.stdin.clone(), files: c.files.clone() }
+}
+
+fn later(now: u64, seconds: f64) -> u64 { now + (std.f64.max(seconds, 0.0) * SECOND).to_u64() }
+
+fn seconds_between(from: u64, to: u64) -> f64 { if to > from { (to - from).to_f64() / SECOND } else { 0.0 } }
+
+fn place(c: Check, kind: Vec<u32>) -> Option<u64> { c.found.find_index(|f| f.kind == kind) }
+
+fn waiting(c: Check) -> u64 {
+    let n: u64 = 0
+    for f in c.found { if f.pending is .Some(_) { n += 1 } }
+    n
+}
+
+/// Runs one case alone, on both sides.
+fn alone(mut c: Check, case: bloodify.cases.Case, signals: std.sys.SignalWatcher) -> bloodify.side.Both
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, bloodify.posix.Libc } fails { bloodify.side.Broken } {
+    c.pair.run([case.clone()], signals)?[0].clone()
+}
+
+fn note(mut c: Check, case: bloodify.cases.Case, o: bloodify.cases.Answer) {
+    c.codes.insert(o.code)
+    c.shapes.push(bloodify.vary.shape(case))
+    if bloodify.kind.crashed(c.own_paths, o) { c.counts.crashed += 1 }
+    c.used.stdin = c.used.stdin || case.stdin.len() > 0
+    c.used.input_files = c.used.input_files || !case.files.is_empty()
+    c.used.stderr = c.used.stderr || o.err.len() > 0
+    c.used.files_written = c.used.files_written || !o.files.is_empty()
+}
+
+fn kind_from(v: bloodify.kind.Verdict, o: bloodify.cases.Answer, p: bloodify.cases.Answer) -> Option<Vec<u32>> {
+    match v {
+        .Hang => .Some(bloodify.text.of("hang")),
+        .Fields { fields } => if fields.is_empty() { .None } else { .Some(bloodify.kind.kind_of(fields, o, p)) },
+        .Unfinished => .None,
+    }
+}
+
+/// A new kind of mismatch is decided by two more runs of the case alone: changes from run to run, such as a random
+/// original, or programs that disturb each other when run side by side, are not blamed on the port.
+fn judge(mut c: Check, case: bloodify.cases.Case, b: bloodify.side.Both, signals: std.sys.SignalWatcher) -> Judged
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, bloodify.posix.Libc } fails { bloodify.side.Broken } {
+    let o = b.original.clone()
+    let p = b.port.clone()
+    let first = bloodify.kind.differs(c.own_paths, o, p)
+    if first is .Unfinished { return Judged { verdict: .Unfinished, original: o, port: p } }
+    let .Some(kind) = kind_from(first, o, p) else { return Judged { verdict: .Match, original: o, port: p } }
+    if place(c, kind) is .Some(_) { return Judged { verdict: .Fail { kind }, original: o, port: p } }
+    let x = alone(mut c, case, signals)?
+    let y = alone(mut c, case, signals)?
+    if bloodify.kind.unfinished(x.original) || bloodify.kind.unfinished(y.original) {
+        return Judged { verdict: .Unfinished, original: o, port: p }
+    }
+    if !bloodify.kind.same(x.original, y.original) { return Judged { verdict: .Unstable, original: o, port: p } }
+    let again = kind_from(bloodify.kind.differs(c.own_paths, x.original, x.port), x.original, x.port)
+    if bloodify.kind.same(x.port, y.port) || (x.port.timeout && y.port.timeout) {
+        if again is .Some(kind) { return Judged { verdict: .Fail { kind }, original: x.original.clone(), port: x.port.clone() } }
+        if !bloodify.kind.same(o, x.original) { return Judged { verdict: .Unstable, original: o, port: p } }
+        // Only too slow while other cases were running.
+        if p.timeout { return Judged { verdict: .Match, original: x.original.clone(), port: x.port.clone() } }
+    } else {
+        p = if again is .Some(_) { x.port.clone() } else { y.port.clone() }  // show an answer that was wrong
+    }
+    Judged { verdict: .Fail { kind: bloodify.text.of("random") }, original: x.original.clone(), port: p }
+}
+
+fn fail_with(mut c: Check, case: bloodify.cases.Case, kind: Vec<u32>, j: Judged) {
+    if place(c, kind) is .Some(i) {
+        c.found[i].count += 1
+        let smaller = if c.found[i].pending is .Some(old) { size(case) < size(old) } else { false }
+        if smaller { c.found[i].pending = .Some(case.clone()) }
+        return
+    }
+    c.found.push(Found {
+        kind: kind.clone(), count: 1, id: case.id.clone(), case: case.clone(), original: j.original.clone(),
+        port: j.port.clone(), pending: .Some(case.clone()),
+    })
+}
+
+/// Whether each case fails in the way `kind`.
+fn failing(mut c: Check, trials: Vec<bloodify.cases.Case>, kind: Vec<u32>, signals: std.sys.SignalWatcher) -> Vec<bool>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, bloodify.posix.Libc } fails { bloodify.side.Broken } {
+    let out: Vec<bool> = []
+    for b in c.pair.run(trials, signals)? {
+        let k = kind_from(bloodify.kind.differs(c.own_paths, b.original, b.port), b.original, b.port)
+        out.push(if k is .Some(k) { k == kind } else { false })
+    }
+    out
+}
+
+fn shrink_and_save(mut c: Check, i: u64, until: u64, signals: std.sys.SignalWatcher)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Fs, bloodify.posix.Libc }
+    fails { bloodify.side.Broken, std.sys.IoError, bloodify.cases.Damaged } {
+    let kind = c.found[i].kind.clone()
+    let whole = plain(c.found[i].case)
+    let small = if c.found[i].pending is .Some(p) { plain(p) } else { whole.clone() }
+    c.found[i].pending = .None
+    if kind == bloodify.text.of("hang") || kind == bloodify.text.of("random") {
+        small = whole  // these are too slow, or not repeatable
+    } else {
+        if bloodify.cases.key(small) != bloodify.cases.key(whole) && !failing(mut c, [small.clone()], kind, signals)?[0] {
+            small = whole.clone()
+        }
+        let known = c.varier.known.clone()
+        let jobs = c.jobs
+        small = bloodify.shrink.shrink<bloodify.side.Broken>(small, known, until, jobs,
+            { trials => failing(mut c, trials, kind, signals)? })?
+        // The shrunk input must fail in the expected way twice in a row, alone.
+        let x = alone(mut c, small, signals)?
+        let y = alone(mut c, small, signals)?
+        let k = kind_from(bloodify.kind.differs(c.own_paths, x.original, x.port), x.original, x.port)
+        let good = (if k is .Some(k) { k == kind } else { false })
+            && bloodify.kind.same(x.original, y.original) && bloodify.kind.same(x.port, y.port)
+        if good {
+            c.found[i].case = small.clone()
+            c.found[i].original = x.original.clone()
+            c.found[i].port = x.port.clone()
+        } else {
+            small = whole
+        }
+    }
+    let key = bloodify.cases.key(small)
+    if c.project.cases.find_index(|k| bloodify.cases.key(k) == key) is .Some(at) {
+        c.found[i].id = c.project.cases[at].id.clone()
+    } else {
+        let new = small.clone()
+        new.expected = .Some(c.found[i].original.clone())
+        new.unstable = .Some(false)
+        new.found = .Some(bloodify.text.of(bloodify.kind.title(kind, c.found[i].original, c.found[i].port)))
+        c.found[i].id = c.project.add(move new)?
+    }
+    let _ = c.varier.seen.insert(key)
+}
+
+/// A recorded case that proves nothing.
+fn drop_case(mut c: Check, id: str, why: str) {
+    c.unstable.push(bloodify.outcome.Unstable { id: id.clone(), why: why.clone() })
+}
+
+fn replay(mut c: Check, signals: std.sys.SignalWatcher)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, bloodify.posix.Libc } fails { bloodify.side.Broken } {
+    let cases: Vec<bloodify.cases.Case> = []
+    for x in c.project.cases { if !(x.unstable ?? false) { cases.push(x.clone()) } }
+    let at: u64 = 0
+    while at < cases.len() {
+        let part = cases.slice(at, std.num.min(at + 4 * c.jobs, cases.len()))
+        at += part.len()
+        let results = c.pair.run(part, signals)?
+        for i in 0..part.len() {
+            let case = part[i].clone()
+            let b = results[i].clone()
+            let .Some(expected) = case.expected else { continue }
+            if !bloodify.kind.as_recorded(c.own_paths, b.original, expected) {
+                b = alone(mut c, case, signals)?  // it may have been disturbed by the others
+                if !bloodify.kind.as_recorded(c.own_paths, b.original, expected) {
+                    drop_case(mut c, case.id, "the original no longer gives its recorded answer")
+                    continue
+                }
+            }
+            let j = judge(mut c, case, b, signals)?
+            match j.verdict {
+                .Unfinished => c.counts.unfinished += 1,
+                .Unstable => drop_case(mut c, case.id, "the original gave two different answers"),
+                .Match => { c.counts.recorded += 1; note(mut c, case, j.original) },
+                .Fail { kind } => {
+                    c.counts.recorded += 1
+                    note(mut c, case, j.original)
+                    c.counts.recorded_failed += 1
+                    fail_with(mut c, case, kind, j)
+                    let .Some(n) = place(c, kind) else { continue }
+                    if !(case.found ?? []).is_empty() && c.found[n].pending is .Some(_) {  // already small: point at it
+                        c.found[n].id = case.id.clone()
+                        c.found[n].case = case.clone()
+                        c.found[n].original = j.original.clone()
+                        c.found[n].port = j.port.clone()
+                        c.found[n].pending = .None
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Explores until time is up, less what shrinking needs. Returns why it stopped, or "" for time.
+fn vary(mut c: Check, signals: std.sys.SignalWatcher) -> str
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, bloodify.posix.Libc } fails { bloodify.side.Broken } {
+    let batch = c.jobs
+    loop {
+        let share = std.f64.min(SHRINK, 0.1 * waiting(c).to_f64())
+        if later(std.sys.Clock.now(), c.seconds * share) >= c.end { return "" }
+        let cases: Vec<bloodify.cases.Case> = []
+        while cases.len() < batch && c.varier.next() is .Some(case) { cases.push(case) }
+        if cases.is_empty() { return "stopped early: no new variation of the recorded cases could be made" }
+        let began = std.sys.Clock.now()
+        let results = c.pair.run(cases, signals)?
+        // About a second of work at a time: waiting for the slower side costs little, --seconds holds.
+        let took = std.f64.max(seconds_between(began, std.sys.Clock.now()), 1.0e-6)
+        batch = std.num.clamp((cases.len().to_f64() / took).to_u64(), c.jobs, 4 * c.jobs)
+        for i in 0..cases.len() {
+            let j = judge(mut c, cases[i], results[i], signals)?
+            match j.verdict {
+                .Unfinished => c.counts.unfinished += 1,
+                .Unstable => c.counts.varied_unstable += 1,
+                .Match => { c.counts.varied += 1; note(mut c, cases[i], j.original) },
+                .Fail { kind } => {
+                    c.counts.varied += 1
+                    note(mut c, cases[i], j.original)
+                    c.counts.varied_failed += 1
+                    fail_with(mut c, cases[i], kind, j)
+                    if c.found.len() >= MAX_KINDS { return "stopped early: $MAX_KINDS kind(s) of mismatch are enough to work on" }
+                },
+            }
+        }
+    }
+}
+
+fn explore(mut c: Check, signals: std.sys.SignalWatcher) -> str
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Fs, bloodify.posix.Libc }
+    fails { bloodify.side.Broken, std.sys.IoError, bloodify.cases.Damaged } {
+    let budget = c.seconds * SHRINK
+    loop {
+        let stopped = vary(mut c, signals)?
+        let now = std.sys.Clock.now()
+        // Shrinking may use what is left if exploring ended early, else its share.
+        let limit = if stopped.len() > 0 { c.end } else { std.num.min(later(now, budget), c.end) }
+        limit = std.num.max(limit, later(now, 1.0))
+        for i in 0..c.found.len() {
+            if c.found[i].pending is .None { continue }
+            let now = std.sys.Clock.now()
+            let left = if limit > now { limit - now } else { 0 }
+            shrink_and_save(mut c, i, now + left / waiting(c), signals)?
+        }
+        budget = seconds_between(std.sys.Clock.now(), limit)
+        if stopped.len() > 0 { return stopped }
+        if std.sys.Clock.now() >= c.end { return "time was up" }
+    }
+}
+
+/// Files of the original itself, whose names in its stderr mean that it crashed.
+fn own_paths(argv: Vec<Vec<u32>>) -> Vec<Vec<u32>> needs { std.sys.Fs } {
+    let out: Vec<Vec<u32>> = []
+    for a in argv {
+        let .Some(path) = bloodify.text.encode(a) else { continue }
+        if a.is_empty() || a[0] != '/' { continue }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(path.view_of()))) is .Ok(s) && s.kind is .File { out.push(a.clone()) }
+    }
+    out
+}
+
+/// What a check found, and the project with the cases that it added.
+pub struct Result { outcome: bloodify.outcome.Outcome, project: bloodify.project.Project }
+
+/// Compares both programs. `Stopped` is the only `Broken` that it fails with: any other ends up in the outcome.
+pub fn run(move project: bloodify.project.Project, port: bloodify.side.Start, seconds: f64, seed: std.bigint.BigInt,
+        signals: std.sys.SignalWatcher) -> Result
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc, bloodify.posix.Libc }
+    fails { bloodify.side.Broken, std.sys.IoError, bloodify.cases.Damaged, bloodify.cases.Usage } {
+    let begin = std.sys.Clock.now()
+    let argv = bloodify.original.argv(project)?
+    let jobs = bloodify.side.jobs()
+    let stable: Vec<bloodify.cases.Case> = []
+    let unstable: Vec<bloodify.outcome.Unstable> = []
+    for x in project.cases {
+        if x.unstable ?? false {
+            unstable.push(bloodify.outcome.Unstable { id: x.id.clone(), why: "two runs of the original differed when it was recorded" })
+        } else {
+            stable.push(x.clone())
+        }
+    }
+    let paths = own_paths(argv)
+    let host = bloodify.side.host()?
+    let pair = bloodify.side.Pair.new(bloodify.side.Start { worker: host, cmd: argv }, port, jobs)?
+    let c = Check {
+        project, seconds, end: begin, varier: bloodify.vary.Varier.new(stable, seed), pair, jobs, own_paths: paths, found: [],
+        counts: bloodify.outcome.Counts {}, unstable, codes: Set.new(), shapes: [], used: bloodify.outcome.Used {},
+    }
+    let stopped = ""
+    let error = ""
+    try {
+        replay(mut c, signals)?
+        c.end = later(std.sys.Clock.now(), seconds)  // many recorded cases must not use up this time
+        stopped = explore(mut c, signals)?
+    } catch {
+        bloodify.side.Broken.Worker { why } => { error = why },
+        e => { c.pair.close(true); fail e },
+    }
+    c.pair.close(error.len() > 0)
+    let failures: Vec<bloodify.outcome.Failure> = []
+    for f in c.found {
+        failures.push(bloodify.outcome.Failure {
+            kind: f.kind.clone(), count: f.count, id: f.id.clone(), case: f.case.clone(), original: f.original.clone(),
+            port: f.port.clone(), title: bloodify.kind.title(f.kind, f.original, f.port),
+        })
+    }
+    let codes = c.codes.items()
+    codes.sort()
+    let took = std.f64.round(seconds_between(begin, std.sys.Clock.now()) * 10.0) / 10.0
+    let outcome = bloodify.outcome.Outcome {
+        counts: c.counts, failures, unstable: c.unstable.clone(), exit_codes: codes, shapes: bloodify.text.sorted_set(c.shapes.clone()),
+        used: c.used, stopped, error, seconds: bloodify.json.float_text(took), seed: "$seed",
+    }
+    Result { outcome, project: c.project }
+}

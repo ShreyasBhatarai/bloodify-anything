@@ -1,0 +1,237 @@
+namespace bloodify.worker
+
+// Runs one program on many cases. Protocol: docs/design.md. An extra key "truncated" is true when output passed the
+// limit and the program was stopped. The first line may hold "jobs": how many cases run at once (default 1); answers
+// keep the order of the cases. Anything that prevents a case from running ends the worker with a message.
+
+struct Config { cmd: Vec<std.bytes.Bytes>, shown: str, timeout: u64, jobs: u64 }
+
+/// One line from stdin and its place.
+struct Job { at: u64, line: Vec<u8> }
+
+struct Done { at: u64, line: Result<str, str> }
+
+/// Results that wait for an earlier one, and the place of the next one to print.
+struct Order { next: u64 = 0, waiting: Vec<Done> }
+
+struct Bad { why: str }
+
+fn why_not_utf8(t: [u32]) -> Bad { Bad { why: "${bloodify.text.repr(t)} cannot be written as UTF-8" } }
+
+fn words(items: [bloodify.json.Value]) -> Vec<std.bytes.Bytes> fails { Bad } {
+    let out: Vec<std.bytes.Bytes> = []
+    for i in 0..items.len() {
+        let .Text { value } = items[i] else { fail Bad { why: "an argument is not a text" } }
+        let .Some(b) = bloodify.text.encode(value) else { fail why_not_utf8(value) }
+        out.push(b)
+    }
+    out
+}
+
+/// Seconds, as nanoseconds.
+fn seconds(v: bloodify.json.Value) -> Option<u64> {
+    let s = match v {
+        .Int { digits } => std.num.parse_f64(digits) ?? -1.0,
+        .Float { value } => value,
+        _ => -1.0,
+    }
+    if s >= 0.0 && s < 1.0e9 { .Some((s * 1.0e9).to_u64()) } else { .None }
+}
+
+fn config(line: Vec<u8>) -> Config fails { Bad, bloodify.json.Bad, bloodify.cases.Damaged } {
+    let v = bloodify.json.parse(bloodify.text.decode(line))?
+    let items = bloodify.cases.list_field(v, "cmd")?
+    let cmd = words(items)?
+    if cmd.is_empty() { fail Bad { why: "'cmd' is empty" } }
+    let shown: Vec<str> = []
+    for c in cmd { shown.push(bloodify.posix.quoted(c.view_of())) }
+    let .Some(timeout) = seconds(bloodify.cases.field(v, "timeout")?) else { fail Bad { why: "'timeout' is not a time" } }
+    let jobs = if bloodify.cases.find(v, "jobs") is .Some(_) { bloodify.cases.int_field(v, "jobs")? } else { 1 }
+    if jobs < 1 || jobs > 64 { fail Bad { why: "'jobs' is not from 1 to 64" } }
+    Config { cmd, shown: "[${std.text.join(shown, ", ")}]", timeout, jobs: jobs.to_u64() }
+}
+
+/// The path without empty parts and dots, or `None` if it could lead out of the folder.
+fn safe(name: [u32]) -> Option<Vec<u32>> {
+    if name.is_empty() || name[0] == '/' { return .None }
+    let parts: Vec<Vec<u32>> = []
+    for p in bloodify.text.split(name, '/') {
+        if p == [46u32, 46] { return .None }
+        if p.is_empty() || p == [46u32] { continue }
+        if !parts.is_empty() { parts.push([47]) }
+        parts.push(p.clone())
+    }
+    .Some(if parts.is_empty() { [46] } else { bloodify.text.concat(parts) })
+}
+
+fn bytes_of(data: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? [] }
+
+fn quoted(name: Vec<u8>) -> str {
+    bloodify.json.dump(bloodify.json.Value.Text { value: bloodify.text.decode(name) }, bloodify.json.Layout {})
+}
+
+/// Runs one case in the new folder `root` and returns the line to print.
+fn run_in(root: str, c: Config, case: bloodify.json.Value, running: std.sync.Mutex<bloodify.execute.Running>) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, bloodify.posix.Libc }
+    fails { Bad, bloodify.cases.Damaged, bloodify.posix.Failed } {
+    let id = bloodify.cases.field(case, "id")?
+    let before: Vec<bloodify.folder.Found> = []
+    let files = bloodify.cases.members_field(case, "files")?
+    for i in 0..files.len() {
+        let .Some(path) = safe(files[i].key) else {
+            let shown = if id is .Text { value } { bloodify.text.show(value) } else { bloodify.json.dump(id, bloodify.json.Layout {}) }
+            fail Bad { why: "unsafe file path in case $shown: ${bloodify.text.repr(files[i].key)}" }
+        }
+        let .Some(name) = bloodify.text.encode(path) else { fail why_not_utf8(path) }
+        let data = bytes_of(bloodify.cases.as_b64(files[i].value, "files")?)
+        bloodify.folder.write(root, name.view_of(), data.clone())?
+        before.retain(|f| f.name.view_of() != name.view_of())
+        before.push(bloodify.folder.Found { name: name.into_vec(), data })
+    }
+    let argv = c.cmd.clone()
+    argv.append_move(words(bloodify.cases.list_field(case, "args")?)?)
+    let data = bytes_of(bloodify.cases.b64_field(case, "stdin")?)
+    let r = bloodify.execute.execute(argv, data, root, "$root.trouble", c.timeout, running)?
+    let after = bloodify.folder.snapshot(root)?
+    let changed: Vec<str> = []
+    for a in after.files {
+        if !before.any(|b| b.name == a.name && b.data == a.data) { changed.push("${quoted(a.name)}: \"${bloodify.cases.b64(a.data)}\"") }
+    }
+    for b in before { if !after.files.any(|a| a.name == b.name) { changed.push("${quoted(b.name)}: null") } }
+    let shown = bloodify.json.dump(id, bloodify.json.Layout {})
+    let out = "{\"id\": $shown, \"code\": ${r.code}, \"out\": \"${bloodify.cases.b64(r.out.view_of())}\", "
+    out.push("\"err\": \"${bloodify.cases.b64(r.err.view_of())}\", \"files\": {${std.text.join(changed, ", ")}}, ")
+    out.push("\"timeout\": ${r.timed_out}, \"truncated\": ${r.truncated || after.big}}\n")
+    out
+}
+
+fn run_case(home: str, c: Config, job: Job, running: std.sync.Mutex<bloodify.execute.Running>) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, bloodify.posix.Libc }
+    fails { Bad, bloodify.json.Bad, bloodify.cases.Damaged, bloodify.posix.Failed } {
+    let case = bloodify.json.parse(bloodify.text.decode(job.line))?
+    let root = bloodify.folder.make("$home/")?
+    defer bloodify.folder.remove(root)
+    run_in(root, c, case, running)?
+}
+
+/// Ends now, with everything this worker started.
+fn leave(code: u8, message: str, home: str, running: std.sync.Mutex<bloodify.execute.Running>)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, bloodify.posix.Libc, std.sys.Clock } {
+    // The lock is never given back: no other program may start now.
+    running.with { r =>
+        for p in r.pids { bloodify.posix.kill_group(p) }
+        for _ in 0..20 {  // a case that was being prepared may still write
+            if !(std.sys.Fs.exists(home) ?? false) { break }
+            bloodify.folder.remove(home)
+            std.time.sleep(std.time.millis(10))
+        }
+        if message.len() > 0 { std.sys.Stdio.write_err_bytes("$message\n") ?? () }
+        std.os.exit(code)
+    }
+}
+
+/// Prints the results that are next, or gives the message of the first that failed.
+fn deliver(move done: Done, mut o: Order) -> Option<str> needs { std.sys.Stdio } {
+    o.waiting.push(move done)
+    loop {
+        let next = o.next
+        let .Some(i) = o.waiting.find_index(|d| d.at == next) else { return .None }
+        let d = o.waiting.swap_remove(i) ?? return .None
+        // The turn moves on only after a printed answer, so nothing follows a failure while the process ends.
+        match d.line {
+            .Err(why) => return .Some(why),
+            .Ok(line) => try { std.sys.Stdio.write_out(line)? } catch { e => return .Some(bloodify.posix.failed(e, "").why) },
+        }
+        o.next += 1
+    }
+}
+
+fn work(home: str, c: Config, jobs: std.sync.Channel<Job>, order: std.sync.Mutex<Order>,
+        running: std.sync.Mutex<bloodify.execute.Running>, busy: std.sync.Atomic<u64>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, bloodify.posix.Libc } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed => break }
+        let line: Result<str, str> = try { .Ok(run_case(home, c, job, running)?) } catch {
+            Bad { why } => .Err(why),
+            bloodify.json.Bad { why } => .Err(why),
+            bloodify.cases.Damaged { why } => .Err(why),
+            bloodify.posix.Failed { why } => .Err(why),
+        }
+        let trouble = order.with { mut o => deliver(Done { at: job.at, line }, mut o) }
+        if trouble is .Some(why) {
+            leave(1, "worker: cannot run ${c.shown}: $why", home, running)
+        }
+    }
+    if busy.fetch_sub(1, .AcqRel) == 1 { leave(0, "", home, running) }
+}
+
+/// The folder for temporary files, as Python chooses it.
+fn temporary() -> str needs { std.sys.Env, std.sys.Fs } {
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        if std.sys.Env.var(name) is .Some(d) && d.len() > 0 && (std.sys.Fs.exists(d) ?? false) { return d }
+    }
+    "/tmp"
+}
+
+fn read(jobs: std.sync.Channel<Job>) needs { std.sys.Stdio } {
+    let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 40 })
+    let at: u64 = 0
+    while (lines.next_line_bytes() ?? .None) is .Some(line) {
+        let _ = jobs.send(Job { at, line })
+        at += 1
+    }
+    jobs.close()
+}
+
+/// Takes the first line and makes the folder for all cases. Ends the process if there is no work or if it fails.
+fn start(jobs: std.sync.Channel<Job>) -> Option<(Config, str)>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let why = try {
+        return .Some((config(jobs.recv()?.line)?, bloodify.folder.make("${temporary()}/bloodify-")?))
+    } catch {
+        std.sync.ChannelClosed => "",
+        Bad { why } => why,
+        bloodify.json.Bad { why } => why,
+        bloodify.cases.Damaged { why } => why,
+        bloodify.posix.Failed { why } => why,
+    }
+    if why.len() > 0 { std.sys.Stdio.write_err_bytes("worker: $why\n") ?? () }
+    std.os.exit(if why.len() > 0 { 1 } else { 0 })
+    .None
+}
+
+/// The worker. It ends the process itself; it returns only if it cannot watch for signals.
+pub fn serve() needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.os.Libc,
+    bloodify.posix.Libc, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    bloodify.posix.default_signal(.Term)
+    bloodify.posix.default_signal(.Int)
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    let jobs = std.sync.Channel.new<Job>(0)
+    let order = std.sync.Mutex.new(Order { next: 1, waiting: [] })  // line 0 is the configuration
+    let running = std.sync.Mutex.new(bloodify.execute.Running { pids: [] })
+    scope {
+        let reader = fork { read(jobs) }
+        if start(jobs) is .Some((c, home)) {
+            let busy = std.sync.Atomic.new(c.jobs)
+            scope {
+                let workers = [fork { work(home, c, jobs, order, running, busy) } for _ in 0..c.jobs]
+                loop {
+                    // The last task that works ends the process, so this ends only with a signal.
+                    if (std.sys.Signals.wait(signals, .None) ?? .None) is .Some(s) {
+                        leave(if s is .Term { 143 } else { 130 }, "", home, running)
+                        break
+                    }
+                }
+                workers.drain_with { move w => w.join_ok() }
+            }
+        }
+        reader.join_ok()
+    }
+    jobs.release()
+    let _ = order.into_inner()
+    let _ = running.into_inner()
+    signals.close()?
+}

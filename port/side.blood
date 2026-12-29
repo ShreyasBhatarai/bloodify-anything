@@ -1,0 +1,225 @@
+namespace bloodify.side
+
+// The two worker processes, one for each program, that get the same cases.
+
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+
+/// Extra seconds for the first answer: a container may have to start.
+const START: u64 = 60
+
+/// Why a check cannot go on.
+pub enum Broken {
+    /// A program could not be run at all, so nothing can be said about it.
+    Worker { why: str }
+    /// This program was told to stop.
+    Stopped
+}
+
+/// One worker process that runs one program, `jobs` cases at a time.
+pub struct Side {
+    priv name: str, priv process: std.sys.IoChild, priv jobs: u64, priv started: bool, priv ended: bool, priv first: str,
+    /// The name of its container, if it runs in one: a name of our own, to be able to remove exactly this one.
+    priv container: str, priv out: std.bytes.Bytes, priv said: std.bytes.Bytes,
+}
+
+/// How to start a worker, and the program that it runs.
+pub struct Start { worker: Vec<str>, cmd: Vec<Vec<u32>> }
+
+/// Starts this program again as the worker, for a program on this machine.
+pub fn host() -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    [std.sys.Process.self_path()?, "--worker"]
+}
+
+/// Cases at once on each side: both sides together use the CPU threads there are. More was measured to gain about a
+/// tenth and leave a small computer no room; 4 at most keeps memory use low.
+pub fn jobs() -> u64 needs { std.os.Libc } { std.num.clamp(std.os.cpu_count() / 2, 1, 4) }
+
+pub fn Side.new(name: str, start: Start, jobs: u64) -> Side needs { std.sys.Process, std.sys.Random } fails { Broken } {
+    let argv = start.worker.clone()
+    let container = ""
+    if argv.len() > 1 && argv[0] == "docker" && argv[1] == "run" {
+        let random = try { std.sys.Random.bytes(16)? } catch { e => fail Broken.Worker { why: e.message() } }
+        container = "bloodify-${std.enc.hex_str(random)}"
+        argv.insert(2, "--name") ?? ()
+        argv.insert(3, container.clone()) ?? ()
+    }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let process = try { std.sys.spawn_io(std.sys.argv_command(argv), options)? } catch {
+        e => fail Broken.Worker {
+            why: "cannot start the worker for the $name: ${bloodify.posix.failed(e, bloodify.posix.quoted(std.bytes.of_str(argv[0]))).why}",
+        },
+    }
+    let cmd = bloodify.json.dump(bloodify.cases.args_value(start.cmd), bloodify.json.Layout {})
+    Side {
+        name: name.clone(), process, jobs, started: false, ended: false,
+        first: "{\"cmd\": $cmd, \"timeout\": ${bloodify.kind.TIMEOUT}, \"jobs\": $jobs}\n",
+        container, out: std.bytes.Bytes.new(), said: std.bytes.Bytes.new(),
+    }
+}
+
+/// Reads what is there on either stream, waiting up to `pause` for an answer. False when the process closed its stdout.
+fn listen(mut s: Side, pause: u64) -> bool {
+    let open = try { s.process.read_stdout_within(mut s.out, pause)? > 0 } catch {
+        std.sys.IoError { kind, .. } => kind is .TimedOut,
+    }
+    try { let _ = s.process.read_stderr_within(mut s.said, 0)? } catch { std.sys.IoError { .. } => {} }
+    open
+}
+
+/// Ends the worker now, even if it hangs, and its container.
+fn stop(mut s: Side) needs { std.sys.Process, bloodify.posix.Libc } {
+    if !s.ended {
+        bloodify.posix.tell(s.process.pid(), .Term)
+        let left = s.process.wait_within(3 * SECOND) ?? .None
+        s.ended = left is .Some(_)
+    }
+    if s.container.len() > 0 {
+        let remove = std.sys.argv_command(["docker", "rm", "-f", s.container.clone()])
+        try { let _ = std.sys.Process.run_status(remove)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// Lets an idle worker end by itself.
+fn finish(mut s: Side) needs { std.sys.Process, bloodify.posix.Libc } {
+    s.process.close_stdin()
+    let left = s.process.wait_within(5 * SECOND) ?? .None
+    s.ended = left is .Some(_)
+    if !s.ended { stop(mut s) }
+}
+
+pub fn Side.close(move s: Side, now: bool) needs { std.sys.Process, bloodify.posix.Libc } {
+    if now { stop(mut s) } else { finish(mut s) }
+    s.process.abort()
+}
+
+/// The error with the last words of the worker. `hung`: it was too slow.
+fn broken(mut s: Side, hung: bool) -> Broken needs { std.sys.Process, bloodify.posix.Libc } {
+    if hung { stop(mut s) } else { finish(mut s) }
+    while (s.process.read_stderr_within(mut s.said, 100 * MS) ?? 0) > 0 {}
+    let text = bloodify.text.strip(bloodify.text.of(std.text.from_utf8_lossy(s.said.view_of())))
+    let end = bloodify.text.show(text.slice(text.len().saturating_sub(600), text.len()))
+    let why = if hung { "stopped answering" } else { "stopped or gave a bad answer" }
+    Broken.Worker { why: "the worker for the ${s.name} $why. ${if end.is_empty() { "It printed no message." } else { end }}" }
+}
+
+/// The input of a worker for these cases, one line for each. Their ids are their places.
+fn lines(cases: Vec<bloodify.cases.Case>) -> str {
+    let out = ""
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let args = bloodify.json.dump(bloodify.cases.args_value(c.args), bloodify.json.Layout {})
+        let files = bloodify.json.dump(bloodify.cases.files_value(c.files), bloodify.json.Layout {})
+        out.push("{\"id\": \"$i\", \"args\": $args, \"stdin\": \"${c.stdin}\", \"files\": $files}\n")
+    }
+    out
+}
+
+/// One round of cases on one side.
+struct Round { text: str, sent: u64, end: u64, count: u64, read: u64, answers: Vec<bloodify.cases.Answer>, over: bool, trouble: Option<Broken> }
+
+fn begin(mut s: Side, cases: Vec<bloodify.cases.Case>) -> Round needs { std.sys.Clock } {
+    let extra = if s.started { 0 } else { START }
+    let rounds = (cases.len() + s.jobs - 1) / s.jobs
+    let text = if s.started { lines(cases) } else { "${s.first}${lines(cases)}" }
+    s.out = std.bytes.Bytes.new()
+    Round {
+        text, sent: 0, end: std.sys.Clock.now() + (bloodify.kind.TIMEOUT * rounds + 10 + extra) * SECOND, count: cases.len(),
+        read: 0, answers: [], over: cases.is_empty(), trouble: .None,
+    }
+}
+
+fn answer(line: [u8], at: u64) -> Option<bloodify.cases.Answer> {
+    let a = try { bloodify.cases.answer_from(bloodify.json.parse(bloodify.text.decode(line))?)? } catch { _ => return .None }
+    if a.id == bloodify.text.of("$at") { .Some(a) } else { .None }
+}
+
+/// Goes on for up to `pause`. Returns whether anything happened.
+fn step(mut s: Side, mut r: Round, pause: u64) -> bool needs { std.sys.Clock, std.sys.Process, bloodify.posix.Libc } {
+    let before = r.sent + s.out.len()
+    if r.sent < r.text.len() {
+        let bytes = std.bytes.of_str(r.text)
+        r.sent += try { s.process.write_some(bytes[r.sent..std.num.min(r.sent + 65536, bytes.len())])? } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { bytes.len() - r.sent },
+        }
+    }
+    let open = listen(mut s, pause)
+    while r.answers.len() < r.count {
+        let rest = s.out.view_of()[r.read..s.out.len()]
+        let .Some(n) = std.bytes.find_byte_opt(rest, '\n') else { break }
+        let .Some(a) = answer(rest[0..n], r.answers.len()) else { r.trouble = .Some(broken(mut s, false)); r.over = true; return true }
+        r.answers.push(a)
+        r.read += n + 1
+    }
+    if r.answers.len() == r.count {
+        s.started = true
+        r.over = true
+    } else if !open {
+        r.trouble = .Some(broken(mut s, false))
+        r.over = true
+    } else if std.sys.Clock.now() >= r.end {
+        r.trouble = .Some(broken(mut s, true))
+        r.over = true
+    }
+    r.over || r.sent + s.out.len() > before
+}
+
+fn told_to_stop(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_)
+}
+
+/// Why a round failed. Ctrl-C reaches the workers as well, and their end can be seen before the signal of this program.
+fn reason(t: Broken, signals: std.sys.SignalWatcher) -> Broken needs { std.sys.Clock, std.sys.Signals } {
+    if told_to_stop(signals) { return Broken.Stopped }
+    std.time.sleep(std.time.millis(100))
+    if told_to_stop(signals) { Broken.Stopped } else { t.clone() }
+}
+
+/// The answers of one side, in the order of the cases.
+pub fn Side.run(mut s: Side, cases: Vec<bloodify.cases.Case>, signals: std.sys.SignalWatcher) -> Vec<bloodify.cases.Answer>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, bloodify.posix.Libc } fails { Broken } {
+    let r = begin(mut s, cases)
+    let pause = MS
+    while !r.over {
+        if told_to_stop(signals) { fail Broken.Stopped }
+        pause = if step(mut s, mut r, pause) { MS } else { std.num.min(pause * 2, 16 * MS) }
+    }
+    if r.trouble is .Some(t) { fail reason(t, signals) }
+    r.answers
+}
+
+pub struct Both { original: bloodify.cases.Answer, port: bloodify.cases.Answer }
+
+pub struct Pair { priv original: Side, priv port: Side }
+
+pub fn Pair.new(original: Start, port: Start, jobs: u64) -> Pair
+    needs { std.sys.Process, std.sys.Random, bloodify.posix.Libc } fails { Broken } {
+    let first = Side.new("original", original, jobs)?
+    let second = try { Side.new("port", port, jobs)? } catch { e => { first.close(false); fail e } }
+    Pair { original: first, port: second }
+}
+
+/// The answers of both programs, in the order of the cases.
+pub fn Pair.run(mut p: Pair, cases: Vec<bloodify.cases.Case>, signals: std.sys.SignalWatcher) -> Vec<Both>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals, bloodify.posix.Libc } fails { Broken } {
+    let a = begin(mut p.original, cases)
+    let b = begin(mut p.port, cases)
+    let pause = MS
+    while !a.over || !b.over {
+        if told_to_stop(signals) { fail Broken.Stopped }
+        let went_on = false
+        if !a.over { went_on = step(mut p.original, mut a, pause) }
+        if !b.over { went_on = step(mut p.port, mut b, pause) || went_on }
+        pause = if went_on { MS } else { std.num.min(pause * 2, 16 * MS) }
+        if a.trouble is .Some(t) { fail reason(t, signals) }
+    }
+    if b.trouble is .Some(t) { fail reason(t, signals) }
+    let out: Vec<Both> = []
+    for i in 0..a.answers.len() { out.push(Both { original: a.answers[i].clone(), port: b.answers[i].clone() }) }
+    out
+}
+
+pub fn Pair.close(move p: Pair, now: bool) needs { std.sys.Process, bloodify.posix.Libc } {
+    p.original.close(now)
+    p.port.close(now)
+}

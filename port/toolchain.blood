@@ -1,0 +1,364 @@
+namespace bloodify.toolchain
+
+// Installs the Blood compiler and runs it, directly or in Docker.
+
+const MEMORY: str = "1500m"
+
+/// Seconds before a silent Docker counts as not answering.
+const DOCKER_WAIT: u64 = 15
+
+/// The same bytes as bloodify/Dockerfile, so that both programs use the same image.
+const RECIPE: str = "# Blood itself is not in the image: it is mounted from the cache folder.\nARG BASE=debian:trixie-slim\nFROM $${BASE}\nRUN apt-get update && apt-get install -y --no-install-recommends clang lld python3 binutils\nENTRYPOINT []\n"
+
+/// Where Blood runs, as kept in the cache by `setup`. `loader` and `user` can be empty.
+struct State { native: bool, blood: str, arch: str = "", image: str = "", user: str = "", loader: str = "", loader_target: str = "" }
+
+fn base() -> str needs { std.sys.Env } { bloodify.release.env("BLOODIFY_BASE_IMAGE", "debian:trixie-slim") }
+
+fn state_path() -> str needs { std.sys.Env, std.sys.Fs } fails { bloodify.release.Problem } { "${bloodify.release.cache()?}/setup-${bloodify.release.VERSION}.json" }
+
+/// What a command prints, or "" if it is missing or fails to end.
+fn output(argv: Vec<str>) -> str needs { std.sys.Process } {
+    let r = try { std.sys.Process.run_status(bloodify.release.quiet(argv, 30))? } catch { std.sys.IoError { .. } => return "" }
+    std.text.trim(r.stdout)
+}
+
+// Choosing where Blood runs.
+
+/// The first number in the text and the one after a dot that follows it.
+fn numbers(t: str) -> (u64, u64) {
+    let at: u64 = 0
+    while at < t.len() && !(t.byte(at) >= '0' && t.byte(at) <= '9') { at += 1 }
+    let end = digits_end(t, at)
+    let first = std.num.parse_u64(t[at..end]) ?? return (0, 0)
+    if end < t.len() && t.byte(end) == '.' { (first, std.num.parse_u64(t[end + 1..digits_end(t, end + 1)]) ?? 0) } else { (first, 0) }
+}
+
+fn digits_end(t: str, from: u64) -> u64 {
+    let end = from
+    while end < t.len() && t.byte(end) >= '0' && t.byte(end) <= '9' { end += 1 }
+    end
+}
+
+fn at_least(v: (u64, u64), major: u64, minor: u64) -> bool { v.0 > major || (v.0 == major && v.1 >= minor) }
+
+/// The Blood build that runs directly on such a computer, or "".
+pub fn native_build(system: str, machine: str, macos: str, glibc: str, clang: str) -> str {
+    let arch: str = match std.text.lower(machine) {
+        "x86_64" | "amd64" => "x86_64",
+        "arm64" | "aarch64" => "arm64",
+        _ => return "",
+    }
+    if system == "Darwin" && arch == "arm64" && at_least(numbers(macos), 15, 0) && !clang.is_empty() { return "macos-arm64" }
+    if system == "Linux" && at_least(numbers(glibc), 2, 27) && at_least(numbers(clang), 16, 0) { return "linux-$arch" }
+    ""
+}
+
+fn is_mac() -> bool { std.os.target() is .MacOs }
+
+fn host_build() -> str needs { std.sys.Process } {
+    let machine = output(["uname", "-m"])
+    if is_mac() {  // running clang without the tools opens an install window
+        return native_build("Darwin", machine, output(["sw_vers", "-productVersion"]), "", output(["xcode-select", "-p"]))
+    }
+    let clang = output(["clang", "--version"])
+    let at = std.text.find(clang, "version") ?? clang.len()
+    let glibc = output(["getconf", "GNU_LIBC_VERSION"])
+    native_build("Linux", machine, "", if glibc.starts_with("glibc") { glibc } else { "" }, clang[at..clang.len()])
+}
+
+fn has_word(t: str, word: str) -> bool {
+    std.text.split(t.replace("\n", " ").replace("\t", " "), " ").any(|w| w == word)
+}
+
+fn host_has_avx2() -> bool needs { std.sys.Process, std.sys.Fs } {
+    if is_mac() { return has_word(output(["sysctl", "-n", "machdep.cpu.leaf7_features"]), "AVX2") }
+    has_word(std.sys.Fs.read_text("/proc/cpuinfo") ?? "", "avx2")
+}
+
+// Docker.
+
+fn docker(args: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { bloodify.release.Problem } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("docker"))]
+    for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let missing = bloodify.release.Problem {
+        why: "Blood does not run directly on this computer, and Docker is not installed. Install Docker, or use macOS 15+ on Apple Silicon with the Xcode Command Line Tools, or Linux with glibc 2.27+ and Clang 16+.",
+    }
+    let r = std.sys.run_bytes_batch([std.sys.RawCommand.new(move argv)], 1) ?? fail missing
+    if r.is_empty() || r[0].spawn is .Some(_) { fail missing }
+    r[0].clone()
+}
+
+/// A Docker command that must answer soon.
+fn quick(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { bloodify.release.Problem } {
+    let words: Vec<str> = ["docker"]
+    for a in args { words.push(a.clone()) }
+    try { std.sys.Process.run_status(bloodify.release.quiet(words, DOCKER_WAIT))? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .TimedOut) { let _ = docker(args)? }  // says that Docker is missing
+            fail silent()
+        },
+    }
+}
+
+fn silent() -> bloodify.release.Problem {
+    bloodify.release.Problem { why: "Docker is installed but did not answer within $DOCKER_WAIT seconds. Check that it is running, then try again." }
+}
+
+fn is_good(e: std.sys.Exit) -> bool { e is .Code { code: 0 } }
+
+fn container_arch() -> str needs { std.sys.Process } fails { bloodify.release.Problem } {
+    let r = quick(["version", "--format", "{{.Server.Arch}}"])?
+    if !is_good(r.status) { fail bloodify.release.Problem { why: "Docker is installed but not answering: ${std.text.trim(r.stderr)}" } }
+    let arch = std.text.trim(r.stdout)
+    if arch != "amd64" && arch != "arm64" { fail bloodify.release.Problem { why: "Blood has no build for Docker containers on $arch." } }
+    arch
+}
+
+/// Id of the container image, built if it is missing.
+fn image(arch: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { bloodify.release.Problem } {
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$RECIPE${base()}$arch")))[0..12].clone()
+    let tag = "bloodify-blood:$key"
+    if !is_good(quick(["image", "inspect", tag.clone()])?.status) {
+        bloodify.release.say("Building the container image from ${base()}")
+        let code = bloodify.release.call_loud(["docker", "build", "--platform", "linux/$arch", "--build-arg", "BASE=${base()}", "-t", tag.clone(), "-"], RECIPE)
+        if code != .Some(0) { fail bloodify.release.Problem { why: "Building the container image failed; Docker's output is above." } }
+    }
+    std.text.trim(quick(["image", "inspect", "--format", "{{.Id}}", tag])?.stdout)
+}
+
+/// Docker reads the option as one row of CSV.
+pub fn mount(source: str, target: str, writable: bool) -> Vec<str> {
+    let fields: Vec<str> = ["type=bind", "source=$source", "target=$target"]
+    if !writable { fields.push("readonly") }
+    let row = std.text.join(["\"${f.replace("\"", "\"\"")}\"" for f in fields], ",")
+    ["--mount", row]
+}
+
+fn run_args(s: State, options: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        "run", "--rm", "-i", "--init", "--network", "none", "--memory", MEMORY.clone(), "--platform", "linux/${s.arch}", "-e", "HOME=/tmp",
+        "-e", "PATH=/opt/blood:/usr/local/bin:/usr/bin:/bin",
+    ]
+    out.append_move(mount(s.blood, "/opt/blood", false))
+    if !s.user.is_empty() { out.push("--user"); out.push(s.user.clone()) }
+    if !s.loader.is_empty() { out.append_move(mount(s.loader, s.loader_target, false)) }
+    out.append_cloned(options)
+    out.push(s.image.clone())
+    out
+}
+
+fn in_container(s: State, command: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { bloodify.release.Problem } {
+    let args = run_args(s, [])
+    args.append_cloned(command)
+    docker(args)?
+}
+
+fn lossy(b: Vec<u8>) -> str { std.text.trim(std.text.from_utf8_lossy(b)) }
+
+/// Files made in a container belong to the user of this computer; Docker Desktop and rootless Docker do that alone.
+fn container_user() -> str needs { std.sys.Process } fails { bloodify.release.Problem } {
+    if is_mac() || quick(["info", "--format", "{{.SecurityOptions}}"])?.stdout.contains("rootless") { return "" }
+    "${output(["id", "-u"])}:${output(["id", "-g"])}"
+}
+
+fn read(s: State, command: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { bloodify.release.Problem } {
+    let r = in_container(s, command)?
+    if !is_good(r.status) { fail bloodify.release.Problem { why: "Reading the container's loader failed: ${lossy(r.stderr)}" } }
+    r.stdout
+}
+
+/// Points the state at a loader without the CPU level check, see loader.blood.
+fn patch_loader(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, bloodify.posix.Libc } fails { bloodify.release.Problem, std.sys.IoError } {
+    let target = lossy(read(s, ["readlink", "-f", "/lib64/ld-linux-x86-64.so.2"])?)
+    let elf = read(s, ["cat", target.clone()])?
+    let code = std.text.from_utf8_lossy(read(s, ["objdump", "-d", target.clone()])?)
+    let patched = try { bloodify.loader.patch(elf, code)? } catch {
+        bloodify.loader.Unfit { why } => fail bloodify.release.Problem {
+            why: "Docker hides this computer's AVX2 support from Blood, and the workaround does not fit the image ${base()}: $why.",
+        },
+    }
+    let path = "${bloodify.release.cache()?}/loader-${std.enc.hex_str(std.crypto.sha256(patched))[0..12]}.so"
+    write(path, patched, 0o755)?
+    s.loader = path
+    s.loader_target = target
+}
+
+// Setup.
+
+fn write(path: str, data: Vec<u8>, mode: u32) needs { std.sys.Fs, bloodify.posix.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.write("$path.new", data)?
+    bloodify.posix.set_mode("$path.new", mode)
+    std.sys.Fs.rename("$path.new", path)?
+}
+
+/// Blood's version line, or "" if the CPU level check stopped it.
+fn version_line(r: std.sys.BytesOutput, place: str) -> str fails { bloodify.release.Problem } {
+    if is_good(r.status) { return lossy(r.stdout) }
+    let error = lossy(r.stderr)
+    if error.contains(bloodify.loader.MESSAGE) { return "" }
+    let code: i64 = match r.status { .Code { code } => code.to_i64(), .Signal { number } => -number.to_i64(), .Unknown => 1 }
+    fail bloodify.release.Problem { why: "Blood does not start $place: ${if error.is_empty() { "exit code $code" } else { error }}" }
+}
+
+fn text(s: str) -> bloodify.json.Value { bloodify.json.Value.Text { value: bloodify.text.of(s) } }
+
+fn or_null(s: str) -> bloodify.json.Value { if s.is_empty() { bloodify.json.Value.Null } else { text(s) } }
+
+fn save(s: State) needs { std.sys.Env, std.sys.Fs, bloodify.posix.Libc } fails { bloodify.release.Problem, std.sys.IoError } {
+    let v = if s.native { bloodify.outcome.object(["mode", "blood"], [text("native"), text(s.blood)]) } else {
+        bloodify.outcome.object(["mode", "blood", "arch", "image", "user", "loader", "loader_target"], [
+            text("docker"), text(s.blood), text(s.arch), text(s.image), or_null(s.user), or_null(s.loader), or_null(s.loader_target),
+        ])
+    }
+    write(state_path()?, std.bytes.of_str(bloodify.json.dump(v, bloodify.json.Layout {})), 0o644)?
+}
+
+fn install_and_test() -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, bloodify.posix.Libc }
+    fails { bloodify.release.Problem, std.sys.IoError } {
+    let too_old = bloodify.release.Problem { why: "This computer's CPU is too old for Blood: it needs AVX2 (Intel Haswell, AMD Zen, or newer)." }
+    let build = host_build()
+    if !build.is_empty() {
+        let blood = bloodify.release.install(build)?
+        let argv: Vec<std.bytes.Bytes> = [
+            std.bytes.Bytes.from_vec(std.bytes.of_str("$blood/blood")), std.bytes.Bytes.from_vec(std.bytes.of_str("--version")),
+        ]
+        let r = std.sys.run_bytes_batch([std.sys.RawCommand.new(move argv)], 1)?
+        if r[0].spawn is .Some(e) { fail bloodify.release.Problem { why: "Blood does not start on this computer: ${bloodify.release.from_io(e).why}" } }
+        let version = version_line(r[0], "on this computer")?
+        if version.is_empty() { fail too_old }
+        save(State { native: true, blood: blood.clone() })?
+        return "$version is ready and runs directly on this computer ($blood)."
+    }
+    let arch = container_arch()?
+    let blood = bloodify.release.install(if arch == "amd64" { "linux-x86_64" } else { "linux-arm64" })?
+    let s = State { native: false, blood, arch, image: image(arch)?, user: container_user()? }
+    let more = ""
+    let version = version_line(in_container(s, ["blood", "--version"])?, "in Docker")?
+    if version.is_empty() {
+        if !host_has_avx2() { fail too_old }
+        patch_loader(mut s)?
+        version = version_line(in_container(s, ["blood", "--version"])?, "in Docker")?
+        if version.is_empty() { fail bloodify.release.Problem { why: "Blood still reports an unsupported CPU with the patched loader." } }
+        more = "\nDocker hides this CPU's AVX2 support, so Bloodify's containers use a copy of their system loader without the CPU level check (${s.loader}). Nothing else is changed."
+    }
+    save(s)?
+    "$version is ready and runs in Docker (${s.blood}, image from ${base()}).$more"
+}
+
+pub fn setup() -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, bloodify.posix.Libc } fails { bloodify.release.Problem } {
+    try {
+        std.sys.Fs.make_dir_all(bloodify.release.cache()?)?
+        // The lock of the Python version, so that both can be used on one cache.
+        let lock = std.sys.Fs.open("${bloodify.release.cache()?}/lock", .ReadWriteCreate)?
+        let out: Result<str, bloodify.release.Problem> = try {
+            std.os.flock(lock, .Exclusive)?
+            .Ok(install_and_test()?)
+        } catch {
+            bloodify.release.Problem { why } => .Err(bloodify.release.Problem { why }),
+            std.sys.IoError { kind, path } => .Err(bloodify.release.from_io(std.sys.IoError { kind, path })),
+            std.os.Errno { code } => .Err(bloodify.release.Problem { why: (std.os.Errno { code }).message() }),
+        }
+        std.sys.Fs.close(move lock)?
+        match out { .Ok(s) => s, .Err(p) => fail p }
+    } catch {
+        bloodify.release.Problem { why } => fail bloodify.release.Problem { why },
+        std.sys.IoError { kind, path } => fail bloodify.release.from_io(std.sys.IoError { kind, path }),
+    }
+}
+
+fn load() -> Option<State> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let v = bloodify.json.parse(bloodify.text.decode(std.sys.Fs.read(state_path()?)?))?
+        let get = [field(v, k) for k in ["mode", "blood", "arch", "image", "user", "loader", "loader_target"]]
+        if get[1].is_empty() { return .None }
+        .Some(State {
+            native: get[0] == "native", blood: get[1].clone(), arch: get[2].clone(), image: get[3].clone(), user: get[4].clone(),
+            loader: get[5].clone(), loader_target: get[6].clone(),
+        })
+    } catch { _ => .None }
+}
+
+/// The text in a field, or "" if it has none.
+fn field(v: bloodify.json.Value, name: str) -> str {
+    if bloodify.cases.find(v, name) is .Some(x) { if x is .Text { value } { return bloodify.text.show(value) } }
+    ""
+}
+
+fn ready() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloodify.release.Problem } {
+    let missing = bloodify.release.Problem { why: "Blood ${bloodify.release.VERSION} is not set up. Run `bloodify setup`." }
+    let .Some(s) = load() else { fail missing }
+    if !bloodify.release.exists(s.blood) || (!s.loader.is_empty() && !bloodify.release.exists(s.loader)) { fail missing }
+    if !s.native {
+        let _arch = container_arch()?  // says so if Docker is not answering
+        if !is_good(quick(["image", "inspect", s.image.clone()])?.status) { fail bloodify.release.Problem { why: "The container image is gone. Run `bloodify setup`." } }
+    }
+    s
+}
+
+// Running.
+
+/// The folder to mount: the nearest one with .bloodify, else `cwd`.
+fn project_of(cwd: str) -> str needs { std.sys.Fs } {
+    let folder = cwd.clone()
+    while !bloodify.release.is_folder(std.path.join(folder, ".bloodify")) {
+        if folder == "/" { return cwd.clone() }
+        folder = (std.path.parent(folder) ?? "/")
+    }
+    folder
+}
+
+/// Runs the compiler with this program's own streams and returns its exit code.
+pub fn blood(args: Vec<Vec<u32>>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodify.release.Problem } {
+    let s = ready()?
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { e => fail bloodify.release.from_io(e) }
+    let words: Vec<str> = ["${s.blood}/blood"]
+    if !s.native {
+        let project = project_of(cwd)
+        let options = mount(project, project, true)
+        options.push("-w")
+        options.push(cwd)
+        if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { options.push("-t") }
+        words = ["docker"]
+        words.append_move(run_args(s, options))
+        words.push("blood")
+    }
+    let argv = [std.bytes.Bytes.from_vec(std.bytes.of_str(w)) for w in words]
+    for a in args { argv.push(bloodify.text.encode(a) ?? fail bloodify.release.Problem { why: "an argument is not UTF-8" }) }
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    match try { std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), options)? } catch { e => fail bloodify.release.from_io(e) } {
+        .Code { code } => code,
+        .Signal { number } => (256 - number.to_u32()).to_u8(),
+        .Unknown => 1,
+    }
+}
+
+/// How to run a compiled port: the worker that can start it, and the port's path as that worker sees it.
+pub fn port(path: str) -> bloodify.side.Start needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bloodify.release.Problem } {
+    let s = ready()?
+    try {
+        let seen = std.sys.Fs.resolve(path)?
+        if s.native { return bloodify.side.Start { worker: bloodify.side.host()?, cmd: [bloodify.text.of(seen)] } }
+        let folder = (std.path.parent(seen) ?? "/")
+        let options = mount(linux_build(s.arch)?, "/bloodify", false)
+        options.append_move(mount(folder, folder, false))
+        let worker: Vec<str> = ["docker"]
+        worker.append_move(run_args(s, options))
+        worker.push("/bloodify")
+        worker.push("--worker")
+        bloodify.side.Start { worker, cmd: [bloodify.text.of(seen)] }
+    } catch { bloodify.release.Problem { why } => fail bloodify.release.Problem { why }, e => fail bloodify.release.from_io(e) }
+}
+
+/// This program as it runs in the container. A Mac needs the Linux build of the same release beside its own.
+fn linux_build(arch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { bloodify.release.Problem, std.sys.IoError } {
+    let own = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    let name = if arch == "amd64" { "bloodify-linux-x86_64" } else { "bloodify-linux-arm64" }
+    let beside = std.path.join((std.path.parent(own) ?? "/"), name)
+    if bloodify.release.exists(beside) { return beside }
+    let same = output(["uname", "-m"])
+    if !is_mac() && (same == "x86_64") == (arch == "amd64") { return own }
+    fail bloodify.release.Problem { why: "Ports run in Docker here, which needs Bloodify's own Linux build: put $name into ${(std.path.parent(own) ?? "/")}." }
+}

@@ -1,0 +1,21 @@
+namespace bloodify.toolchain
+
+test "chooses where Blood runs" {
+    let tools = "/Library/Developer"
+    assert native_build("Darwin", "arm64", "15.0", "", tools) == "macos-arm64"
+    assert native_build("Darwin", "arm64", "26.1", "", tools) == "macos-arm64"
+    assert native_build("Darwin", "arm64", "14.7", "", tools) == ""
+    assert native_build("Darwin", "arm64", "15.0", "", "") == ""
+    assert native_build("Darwin", "x86_64", "15.0", "", tools) == ""
+    assert native_build("Linux", "x86_64", "", "glibc 2.27", "version 16.0.6") == "linux-x86_64"
+    assert native_build("Linux", "aarch64", "", "glibc 2.41", "version 19.1.7") == "linux-arm64"
+    assert native_build("Linux", "x86_64", "", "glibc 2.41", "version 14.0.0") == ""
+    assert native_build("Linux", "x86_64", "", "glibc 2.9", "version 19.1.7") == ""
+    assert native_build("Linux", "x86_64", "", "", "version 19.1.7") == ""
+    assert native_build("Linux", "riscv64", "", "glibc 2.41", "version 19.1.7") == ""
+}
+
+test "a mount is one row of CSV" {
+    assert mount("/a,b", "/c", false) == ["--mount", "\"type=bind\",\"source=/a,b\",\"target=/c\",\"readonly\""]
+    assert mount("/a\"b", "/c", true)[1] == "\"type=bind\",\"source=/a\"\"b\",\"target=/c\""
+}

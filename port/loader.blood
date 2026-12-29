@@ -1,0 +1,193 @@
+namespace bloodify.loader
+
+// Makes a copy of glibc's x86-64 loader that skips its CPU level check.
+//
+// Docker Desktop can hide AVX2 from containers although the CPU has it. Only the loader checks the level, so a patched
+// copy, mounted over the loader in our own containers, is enough. The two checks are found from the disassembly;
+// anything unexpected is refused.
+
+pub const MESSAGE: str = "CPU ISA level is lower than required"
+
+pub struct Unfit { why: str }
+
+/// One loaded part of the file.
+@derive(Copy) struct Segment { offset: u64, address: u64, size: u64 }
+
+struct Instruction { address: u64, code: Vec<u8>, name: str, operands: str }
+
+/// The little-endian number in `n` bytes.
+fn read(elf: [u8], at: u64, n: u64) -> u64 fails { Unfit } {
+    if at + n > elf.len() { fail Unfit { why: "the container's loader is cut short" } }
+    let out: u64 = 0
+    for i in 0..n { out = out * 256 + elf[at + n - 1 - i].to_u64() }
+    out
+}
+
+fn segments(elf: [u8]) -> Vec<Segment> fails { Unfit } {
+    let head: [u8; 6] = [0x7f, 'E', 'L', 'F', 2, 1]
+    if elf.len() < 64 || elf[0..6] != head || read(elf, 18, 2)? != 62 {
+        fail Unfit { why: "the container's loader is not an x86-64 ELF file" }
+    }
+    let table = read(elf, 32, 8)?
+    let size = read(elf, 54, 2)?
+    let out: Vec<Segment> = []
+    for i in 0..read(elf, 56, 2)? {
+        let at = table + i * size
+        if read(elf, at, 4)? == 1 {
+            out.push(Segment { offset: read(elf, at + 8, 8)?, address: read(elf, at + 16, 8)?, size: read(elf, at + 32, 8)? })
+        }
+    }
+    out
+}
+
+fn outside(value: u64) -> Unfit { Unfit { why: "address ${shown(value)} is outside the loader's loaded parts" } }
+
+fn address_of(s: Vec<Segment>, offset: u64) -> u64 fails { Unfit } {
+    for p in s { if offset >= p.offset && offset < p.offset + p.size { return offset - p.offset + p.address } }
+    fail outside(offset)
+}
+
+fn offset_of(s: Vec<Segment>, address: u64) -> u64 fails { Unfit } {
+    for p in s { if address >= p.address && address < p.address + p.size { return address - p.address + p.offset } }
+    fail outside(address)
+}
+
+/// The number in hexadecimal digits. An address has at most 16 of them.
+fn number(digits: str) -> u64 {
+    let out: u64 = 0
+    for i in 0..std.num.min(digits.len(), 16) {
+        let c = digits.byte(i)
+        out = out * 16 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64()
+    }
+    out
+}
+
+fn shown(n: u64) -> str {
+    let out = if n < 16 { "" } else { shown(n / 16) }
+    let digit = n % 16
+    out.push("0123456789abcdef"[digit..digit + 1])
+    out
+}
+
+fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+
+/// The hexadecimal number at the start of `s`, if a blank follows it or nothing.
+fn target(s: str) -> Option<u64> {
+    let n: u64 = 0
+    while n < s.len() && is_hex(s.byte(n)) { n += 1 }
+    if n == 0 || (n < s.len() && (s.byte(n) != ' ' || n + 1 >= s.len() || s.byte(n + 1) != '<')) { return .None }
+    .Some(number(s[0..n]))
+}
+
+/// One line of objdump. The name is empty if the line only goes on with the bytes of the one before.
+fn instruction(line: str) -> Option<Instruction> {
+    let s = std.text.trim(line)
+    let colon: u64 = 0
+    while colon < s.len() && is_hex(s.byte(colon)) { colon += 1 }
+    if colon == 0 || colon + 1 >= s.len() || s.byte(colon) != ':' || s.byte(colon + 1) != '\t' { return .None }
+    let address = number(s[0..colon])
+    let code: Vec<u8> = []
+    let at = colon + 2
+    while at + 1 < s.len() && is_hex(s.byte(at)) && is_hex(s.byte(at + 1)) && (at + 2 == s.len() || s.byte(at + 2) == ' ') {
+        code.push(number(s[at..at + 2]).to_u8())
+        at = std.num.min(at + 3, s.len())
+    }
+    if code.is_empty() { return .None }
+    let rest = std.text.trim(s[at..s.len()])
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != ' ' && rest.byte(end) != '\t' { end += 1 }
+    .Some(Instruction { address, code, name: rest[0..end].clone(), operands: std.text.trim(rest[end..rest.len()]) })
+}
+
+fn instructions(disassembly: str) -> Vec<Instruction> {
+    let out: Vec<Instruction> = []
+    for line in std.text.split(disassembly, "\n") {
+        let .Some(i) = instruction(line) else { continue }
+        if !i.name.is_empty() { out.push(i) } else if !out.is_empty() {
+            let last = out.len() - 1
+            for b in i.code { out[last].code.push(b) }
+        }
+    }
+    out
+}
+
+/// Addresses of the texts that hold the message.
+fn messages(elf: [u8], parts: Vec<Segment>) -> Vec<u64> fails { Unfit } {
+    let wanted = std.bytes.of_str(MESSAGE)
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < elf.len() {
+        let found = std.bytes.find(elf, at, elf.len(), wanted)
+        if found >= elf.len() { break }
+        let end = found + wanted.len()
+        at = found + 1
+        if end < elf.len() && elf[end] == '\n' { end += 1 }
+        if end >= elf.len() || elf[end] != 0 { continue }
+        let start = found
+        while start > 0 && elf[start - 1] != 0 { start -= 1 }
+        out.push(address_of(parts, start)?)
+    }
+    out
+}
+
+/// Addresses of the two `jne` instructions that lead to the error.
+pub fn find_sites(elf: [u8], disassembly: str) -> Vec<u64> fails { Unfit } {
+    let parts = segments(elf)?
+    let texts = messages(elf, parts)?
+    let code = instructions(disassembly)
+    let jumps: Map<u64, Vec<u64>> = Map.new()  // target -> indexes of the instructions that jump there
+    for i in 0..code.len() {
+        if !code[i].name.starts_with("j") { continue }
+        let .Some(to) = target(code[i].operands) else { continue }
+        let known: Vec<u64> = if (try jumps.get(to)) is .Ok(v) { v.clone() } else { [] }
+        known.push(i)
+        jumps.insert(to, known)
+    }
+    let blocks: Vec<(u64, u64)> = []  // first and last instruction of each block that uses the message
+    for i in 0..code.len() {
+        let mark = std.text.find(code[i].operands, "# ") ?? continue
+        let .Some(to) = target(code[i].operands[mark + 2..code[i].operands.len()]) else { continue }
+        if !texts.any(|t| t == to) { continue }
+        let first = i
+        while !jumps.contains(code[first].address) {
+            if first == 0 || i - (first - 1) > 8 || code[first - 1].name == "jmp" || code[first - 1].name == "ret" {
+                fail Unfit { why: "nothing jumps to the code at ${shown(code[i].address)} that uses the message" }
+            }
+            first -= 1
+        }
+        blocks.push((first, i))
+    }
+    let sites: Vec<u64> = []
+    for b in blocks {
+        let .Ok(sources) = try jumps.get(code[b.0].address) else { continue }
+        for j in sources {
+            // A jump from one error block to another only picks the wording.
+            if blocks.any(|x| x.0 <= j && j <= x.1) { continue }
+            let c = code[j].clone()
+            if c.name != "jne" || c.code.len() != 6 || c.code[0] != 0x0f || c.code[1] != 0x85 || j == 0 || code[j - 1].name != "test" {
+                fail Unfit { why: "unexpected instruction at ${shown(c.address)} before the error" }
+            }
+            let at = offset_of(parts, c.address)?
+            if at + 6 > elf.len() || elf[at..at + 6] != c.code.view_of() {
+                fail Unfit { why: "the disassembly does not match the loader at ${shown(c.address)}" }
+            }
+            sites.push(c.address)
+        }
+    }
+    sites.sort()
+    if sites.len() != 2 || sites[0] == sites[1] {
+        let n = if sites.len() == 2 { 1 } else { sites.len() }
+        fail Unfit { why: "expected 2 CPU level checks in the loader, found $n" }
+    }
+    sites
+}
+
+pub fn patch(elf: Vec<u8>, disassembly: str) -> Vec<u8> fails { Unfit } {
+    let parts = segments(elf)?
+    let out = elf.clone()
+    for address in find_sites(elf, disassembly)? {
+        let at = offset_of(parts, address)?
+        for i in 0..6u64 { out[at + i] = 0x90 }
+    }
+    out
+}

@@ -1,0 +1,101 @@
+namespace bloodify.diff
+
+/// The parts of an answer that are compared, in the order in which they are named.
+@derive(Copy, Eq) pub enum Field { Code, Out, Err, Files }
+
+fn label(f: Field) -> str {
+    match f { .Code => "exit code", .Out => "stdout", .Err => "stderr", .Files => "files" }
+}
+
+pub fn change_of(a: bloodify.cases.Answer, name: Vec<u32>) -> Option<view bloodify.cases.Change> {
+    for i in 0..a.files.len() { if a.files[i].name == name { return .Some(a.files[i]) } }
+    .None
+}
+
+/// Whether both programs did the same to the file. An empty file is not the same as no file.
+pub fn same_change(o: bloodify.cases.Answer, p: bloodify.cases.Answer, name: Vec<u32>) -> bool {
+    match (change_of(o, name), change_of(p, name)) {
+        (.Some(a), .Some(b)) => a.data == b.data,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+/// Names of the files that either program changed, sorted.
+pub fn changed_names(o: bloodify.cases.Answer, p: bloodify.cases.Answer) -> Vec<Vec<u32>> {
+    let names = [f.name.clone() for f in o.files]
+    for f in p.files { names.push(f.name.clone()) }
+    bloodify.text.sorted_set(move names)
+}
+
+/// The parts that differ.
+pub fn fields(o: bloodify.cases.Answer, p: bloodify.cases.Answer) -> Vec<Field> {
+    let out: Vec<Field> = []
+    if o.code != p.code { out.push(.Code) }
+    if o.out != p.out { out.push(.Out) }
+    if o.err != p.err { out.push(.Err) }
+    for name in changed_names(o, p) {
+        if !same_change(o, p, name) { out.push(.Files); break }
+    }
+    out
+}
+
+/// What differs, and the text each program gave there: nothing for a file it deleted or did not touch.
+pub struct Sides { place: str, original: Option<Vec<u32>>, port: Option<Vec<u32>> }
+
+fn contents(a: bloodify.cases.Answer, name: Vec<u32>) -> Option<Vec<u32>> {
+    let .Some(c) = change_of(a, name) else { return .None }
+    let .Some(data) = c.data else { return .None }
+    .Some(bloodify.cases.text(data))
+}
+
+/// The texts behind the first part that differs, when that is not the exit code.
+pub fn sides(first: Field, o: bloodify.cases.Answer, p: bloodify.cases.Answer) -> Sides {
+    if first == .Files {
+        for name in changed_names(o, p) {
+            if !same_change(o, p, name) {
+                return Sides { place: "file ${bloodify.text.repr(name)}", original: contents(o, name), port: contents(p, name) }
+            }
+        }
+    }
+    let (a, b) = if first == .Err { (o.err.clone(), p.err.clone()) } else { (o.out.clone(), p.out.clone()) }
+    Sides { place: label(first), original: .Some(bloodify.cases.text(a)), port: .Some(bloodify.cases.text(b)) }
+}
+
+/// The first line that differs: its number, the line on each side, and the part of it that differs.
+/// A side is nothing when it has no such line.
+pub struct Difference {
+    line: u64, original: Option<Vec<u32>>, port: Option<Vec<u32>>, original_part: Vec<u32> = [], port_part: Vec<u32> = [],
+}
+
+pub fn first_difference(a: Vec<u32>, b: Vec<u32>) -> Difference {
+    let xs = bloodify.text.split(a, 10)
+    let ys = bloodify.text.split(b, 10)
+    let i: u64 = 0
+    while i < xs.len() && i < ys.len() && xs[i] == ys[i] { i += 1 }
+    if i == xs.len() && i == ys.len() { i -= 1 }  // equal texts: Python's loop ends on the last line
+    if i >= xs.len() { return Difference { line: i + 1, original: .None, port: .Some(ys[i].clone()) } }
+    if i >= ys.len() { return Difference { line: i + 1, original: .Some(xs[i].clone()), port: .None } }
+    let x = xs[i].clone()
+    let y = ys[i].clone()
+    let shorter = std.num.min(x.len(), y.len())
+    let head: u64 = 0
+    while head < shorter && x[head] == y[head] { head += 1 }
+    let tail: u64 = 0
+    while head + tail < shorter && x[x.len() - 1 - tail] == y[y.len() - 1 - tail] { tail += 1 }
+    let original_part = x.slice(head, x.len() - tail)
+    let port_part = y.slice(head, y.len() - tail)
+    Difference { line: i + 1, original: .Some(x), port: .Some(y), original_part, port_part }
+}
+
+/// Both texts quoted. Invisible characters are escaped, and all but ASCII if the two look alike.
+pub fn quote_both(x: Vec<u32>, y: Vec<u32>, limit: u64) -> (str, str) {
+    let alike = bloodify.normal.look_alike(x, y)
+    (quote(x, limit, alike), quote(y, limit, alike))
+}
+
+fn quote(t: Vec<u32>, limit: u64, only_ascii: bool) -> str {
+    let shown = t.slice(0, std.num.min(limit, t.len()))
+    let s = if only_ascii { bloodify.text.ascii(shown) } else { bloodify.text.repr(shown) }
+    if t.len() > limit { "$s..." } else { s }
+}

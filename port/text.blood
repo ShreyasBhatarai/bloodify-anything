@@ -1,0 +1,239 @@
+namespace bloodify.text
+
+// Text here is a Vec<u32> of code points, exactly as Python's str holds it. A str cannot do this: a byte
+// that is not UTF-8 is kept as one of U+DC80 to U+DCFF, so that any input survives being read and written.
+
+pub fn of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c: u32 in s.chars() { out.push(c) }
+    out
+}
+
+fn is_tail(b: [u8], i: u64) -> bool { i < b.len() && b[i] >= 0x80 && b[i] < 0xc0 }
+
+/// Bytes in the UTF-8 character at `i`, or 0 if there is no valid one.
+fn char_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c < 0x80 { return 1 }
+    if c < 0xc2 || c > 0xf4 || !is_tail(b, i + 1) { return 0 }
+    if c < 0xe0 { return 2 }
+    let next = b[i + 1]
+    if (c == 0xe0 && next < 0xa0) || (c == 0xed && next > 0x9f) || !is_tail(b, i + 2) { return 0 }
+    if c < 0xf0 { return 3 }
+    if (c == 0xf0 && next < 0x90) || (c == 0xf4 && next > 0x8f) || !is_tail(b, i + 3) { return 0 }
+    4
+}
+
+/// bytes.decode("utf-8", "surrogateescape")
+pub fn decode(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let n = char_len(b, i)
+        if n == 0 { out.push(0xdc00 + b[i].to_u32()); i += 1; continue }
+        let c = b[i].to_u32()
+        if n == 2 { c = c & 0x1f }
+        if n == 3 { c = c & 0x0f }
+        if n == 4 { c = c & 0x07 }
+        for k in 1..n { c = (c << 6) | (b[i + k].to_u32() & 0x3f) }
+        out.push(c)
+        i += n
+    }
+    out
+}
+
+pub fn is_surrogate(c: u32) -> bool { c >= 0xd800 && c <= 0xdfff }
+
+/// str.encode("utf-8", "surrogateescape"), or nothing where Python refuses a surrogate.
+pub fn encode(t: [u32]) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let plain = ""
+    for c in t {
+        if !is_surrogate(c) { plain.push_scalar(c); continue }
+        if c < 0xdc80 || c > 0xdcff { return .None }
+        out.push_str(plain)
+        plain = ""
+        out.push_byte((c - 0xdc00).to_u8())
+    }
+    out.push_str(plain)
+    .Some(out)
+}
+
+fn hex(c: u32, width: u64) -> str {
+    let digits = ""
+    let shift = width.to_u32() * 4
+    while shift > 0 {
+        shift -= 4
+        digits.push_byte(std.enc.hex_digit_lower(((c >> shift) & 15).to_u64()))
+    }
+    digits
+}
+
+/// A str for printing and for UTF-8 files: errors="backslashreplace".
+pub fn show(t: [u32]) -> str {
+    let out = ""
+    for c in t {
+        if is_surrogate(c) { out.push("\\u${hex(c, 4)}") } else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn quoted(t: [u32], only_ascii: bool) -> str {
+    let single = false
+    let double = false
+    for c in t {
+        if c == 39 { single = true }
+        if c == 34 { double = true }
+    }
+    let quote: u32 = if single && !double { 34 } else { 39 }
+    let out = ""
+    out.push_scalar(quote)
+    for c in t {
+        if c == quote || c == 92 {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if c >= 32 && c < 127 {
+            out.push_scalar(c)
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c > 127 && !only_ascii && bloodify.unicode.is_printable(c) {
+            out.push_scalar(c)
+        } else if c < 0x100 {
+            out.push("\\x${hex(c, 2)}")
+        } else if c < 0x10000 {
+            out.push("\\u${hex(c, 4)}")
+        } else {
+            out.push("\\U${hex(c, 8)}")
+        }
+    }
+    out.push_scalar(quote)
+    out
+}
+
+/// Python's ascii(s)
+pub fn ascii(t: [u32]) -> str { quoted(t, true) }
+
+/// Python's repr(s)
+pub fn repr(t: [u32]) -> str { quoted(t, false) }
+
+fn ends_line(c: u32) -> bool {
+    (c >= 10 && c <= 13) || (c >= 0x1c && c <= 0x1e) || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+/// s.splitlines(True)
+pub fn split_lines(t: [u32]) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        i += 1
+        if !ends_line(c) { continue }
+        if c == 13 && i < t.len() && t[i] == 10 { i += 1 }
+        out.push(t[from..i].to_vec())
+        from = i
+    }
+    if from < t.len() { out.push(t[from..t.len()].to_vec()) }
+    out
+}
+
+/// s.split(sep) for one character
+pub fn split(t: [u32], sep: u32) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let from: u64 = 0
+    for i in 0..t.len() {
+        if t[i] == sep {
+            out.push(t[from..i].to_vec())
+            from = i + 1
+        }
+    }
+    out.push(t[from..t.len()].to_vec())
+    out
+}
+
+/// The pieces as one text. Several arguments of `+` and "".join in the original are this.
+pub fn concat(parts: Vec<Vec<u32>>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in parts { for c in p { out.push(c) } }
+    out
+}
+
+/// s.replace(old, new, limit)
+pub fn replace(t: [u32], old: [u32], new: [u32], limit: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let left = limit
+    let i: u64 = 0
+    while i < t.len() {
+        if left > 0 && starts_with(t[i..t.len()], old) {
+            for c in new { out.push(c) }
+            i += old.len()
+            left -= 1
+        } else {
+            out.push(t[i])
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn starts_with(t: [u32], head: [u32]) -> bool {
+    if head.len() > t.len() { return false }
+    for i in 0..head.len() { if t[i] != head[i] { return false } }
+    true
+}
+
+pub fn contains(t: [u32], part: [u32]) -> bool {
+    if part.is_empty() { return true }
+    for i in 0..t.len() { if starts_with(t[i..t.len()], part) { return true } }
+    false
+}
+
+pub fn has(t: [u32], c: u32) -> bool {
+    for x in t { if x == c { return true } }
+    false
+}
+
+pub fn compare(a: [u32], b: [u32]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    a.len().cmp(b.len())
+}
+
+/// sorted(set(items))
+pub fn sorted_set(move items: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    items.sort_by({ (a: Vec<u32>, b: Vec<u32>) -> Ordering => compare(a, b) })
+    let out: Vec<Vec<u32>> = []
+    for t in move items {
+        if out.is_empty() || compare(out[out.len() - 1], t) != .Equal { out.push(t) }
+    }
+    out
+}
+
+/// Whether a sorted list holds the text.
+pub fn found(items: Vec<Vec<u32>>, t: [u32]) -> bool {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match compare(items[mid], t) {
+            .Equal => return true,
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    false
+}
+
+/// Without the blanks at both ends.
+pub fn strip(t: Vec<u32>) -> Vec<u32> {
+    let end = t.len()
+    while end > 0 && bloodify.unicode.is_space(t[end - 1]) { end -= 1 }
+    let begin: u64 = 0
+    while begin < end && bloodify.unicode.is_space(t[begin]) { begin += 1 }
+    t.slice(begin, end)
+}

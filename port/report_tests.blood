@@ -1,0 +1,49 @@
+namespace bloodify.report
+
+fn answer(out: str) -> bloodify.cases.Answer {
+    bloodify.cases.Answer { id: [], code: 0, out: bloodify.cases.b64(std.bytes.of_str(out)), err: "", files: [] }
+}
+
+fn outcome() -> bloodify.outcome.Outcome {
+    bloodify.outcome.Outcome {
+        counts: bloodify.outcome.Counts {
+            recorded: 2, recorded_failed: 0, varied: 10, varied_failed: 0, varied_unstable: 0, unfinished: 0, crashed: 0,
+        },
+        failures: [], unstable: [], exit_codes: [0], shapes: [[0xe9]],
+        used: bloodify.outcome.Used { stdin: true, input_files: true, stderr: true, files_written: true },
+        stopped: "time was up", error: "", seconds: "1.5", seed: "7",
+    }
+}
+
+test "a clean check" {
+    let c = outcome()
+    let text = render(c, ["old"])
+    assert clean(c) && text.starts_with("# Bloodify report\n\nWARNING: old\n\nNo difference found in 12 inputs.")
+    assert text.contains("(seed 7, 1.5 s, time was up)") && text.contains("used the form `\\xe9`") && !text.contains("## Failing")
+}
+
+test "nothing compared is not clean" {
+    let c = outcome()
+    c.counts.recorded = 0
+    c.counts.varied = 0
+    assert !clean(c) && summary(c).starts_with("NOTHING WAS COMPARED")
+    c.error = "it broke"
+    assert summary(c).starts_with("CHECK FAILED: it broke\n")
+}
+
+test "an empty file is not the same as no file" {
+    let o = answer("same")
+    let p = answer("same")
+    o.files.push(bloodify.cases.Change { name: bloodify.text.of("out"), data: .Some("") })
+    let case = bloodify.cases.Case { args: [] }
+    let text = show(bloodify.outcome.Failure { kind: [], count: 1, id: "", case, original: o, port: p, title: "t" })
+    assert text.starts_with("### not saved: t\n") && text.contains("original: exit 0\n  file 'out': ''\n")
+    assert text.contains("port: exit 0\n  file 'out': unchanged or not created\n")
+}
+
+test "points at the difference in long text" {
+    let rows = std.text.repeat("row\n", 60)
+    let case = bloodify.cases.Case { args: [] }
+    let text = show(bloodify.outcome.Failure { kind: [], count: 1, id: "c1", case, original: answer("${rows}é"), port: answer("${rows}e\u{301}"), title: "t" })
+    assert text.contains("first difference, stdout line 61:\n  original: '\\xe9'\n  port    : 'e\\u0301'\n")
+}

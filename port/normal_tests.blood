@@ -1,0 +1,9 @@
+namespace bloodify.normal
+
+fn alike(a: str, b: str) -> bool { look_alike(bloodify.text.of(a), bloodify.text.of(b)) }
+
+test "texts that look alike" {
+    assert alike("é", "e\u{301}") && alike("ﬁ²", "fi2") && alike("각", "\u{1100}\u{1161}\u{11a8}")
+    assert alike("q\u{323}\u{307}", "q\u{307}\u{323}")
+    assert !alike("a\u{301}\u{300}", "a\u{300}\u{301}") && !alike("a", "а") && alike("", "")
+}

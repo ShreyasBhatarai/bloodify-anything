@@ -1,0 +1,117 @@
+namespace bloodify.project
+
+/// State of the project being converted: .bloodify/ in its root folder.
+pub struct Project { root: str, config: Vec<bloodify.json.Member>, cases: Vec<bloodify.cases.Case> }
+
+fn lines_of(bytes: [u8], name: str) -> Vec<Vec<u32>> fails { bloodify.cases.Damaged } {
+    let s = try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => fail bloodify.cases.Damaged { why: "$name is not UTF-8" },
+    }
+    // Python reads \r\n and \r in a text file as \n.
+    bloodify.text.split(bloodify.text.of(s.replace("\r\n", "\n").replace("\r", "\n")), 10)
+}
+
+fn is_blank(t: [u32]) -> bool {
+    for c in t { if !bloodify.unicode.is_space(c) { return false } }
+    true
+}
+
+fn parse(t: Vec<u32>, name: str) -> bloodify.json.Value fails { bloodify.cases.Damaged } {
+    try { bloodify.json.parse(t)? } catch {
+        bloodify.json.Bad { why } => fail bloodify.cases.Damaged { why: "$name: $why" },
+    }
+}
+
+/// What Python takes for false: such a file counts as missing.
+fn is_nothing(v: bloodify.json.Value) -> bool {
+    match v {
+        .Null => true,
+        .Bool { value } => !value,
+        .Int { digits } => digits == "0",
+        .Float { value } => value == 0.0,
+        .Text { value } => value.is_empty(),
+        .List { items } => items.is_empty(),
+        .Object { members } => members.is_empty(),
+    }
+}
+
+/// The JSON in a file of .bloodify, or nothing if there is no such file or nothing in it.
+pub fn read(root: str, name: str) -> Option<bloodify.json.Value>
+    needs { std.sys.Fs } fails { std.sys.IoError, bloodify.cases.Damaged } {
+    let bytes = try { std.sys.Fs.read("$root/.bloodify/$name")? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return .None,
+        _ => ?,
+    }
+    let text: Vec<u32> = []
+    for line in lines_of(bytes.view_of(), name)? {
+        if !text.is_empty() { text.push(10) }
+        for c in line { text.push(c) }
+    }
+    let v = parse(text, name)?
+    if is_nothing(v) { .None } else { .Some(v) }
+}
+
+/// Writes a file of .bloodify whole: after a crash there is the old one or the new one.
+pub fn write(root: str, name: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.bloodify")?
+    let path = "$root/.bloodify/$name"
+    std.sys.write_text("$path.tmp", content)?
+    std.sys.Fs.rename("$path.tmp", path)?
+}
+
+pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError, bloodify.cases.Damaged } {
+    let p = Project { root: root.clone(), config: [], cases: [] }
+    if read(root, "config.json")? is .Some(v) {
+        let .Object { members } = v else { fail bloodify.cases.Damaged { why: "config.json is not an object" } }
+        p.config = members.clone()
+    }
+    let bytes = try { std.sys.Fs.read("$root/.bloodify/cases.jsonl")? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return p,
+        _ => ?,
+    }
+    for line in lines_of(bytes.view_of(), "cases.jsonl")? {
+        if !is_blank(line) { p.cases.push(bloodify.cases.from_json(parse(line, "cases.jsonl")?)?) }
+    }
+    p
+}
+
+pub fn Project.set(mut p: Project, name: str, move value: bloodify.json.Value) {
+    bloodify.json.put(mut p.config, bloodify.text.of(name), move value)
+}
+
+pub fn Project.save_config(p: Project) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let config = bloodify.json.Value.Object { members: p.config.clone() }
+    write(p.root, "config.json", "${bloodify.json.dump(config, bloodify.json.Layout { indent: .Some(1) })}\n")?
+}
+
+fn number_of(c: bloodify.cases.Case) -> u64 fails { bloodify.cases.Damaged } {
+    let n: Option<u64> = if c.id.is_empty() { .None } else { try std.num.parse_u64(c.id[1..c.id.len()]) }
+    let .Some(n) = n else { fail bloodify.cases.Damaged { why: "cases.jsonl: bad id '${c.id}'" } }
+    n
+}
+
+/// Stores a case and answers its id. One with the same input is replaced and keeps its id.
+pub fn Project.add(mut p: Project, move case: bloodify.cases.Case) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, bloodify.cases.Damaged } {
+    let key = bloodify.cases.key(case)
+    let last: u64 = 0
+    let same: Option<u64> = .None
+    for i in 0..p.cases.len() {
+        if same is .None && bloodify.cases.key(p.cases[i]) == key { same = .Some(i) }
+    }
+    if same is .Some(i) {
+        case.id = p.cases[i].id.clone()
+    } else {
+        for c in p.cases { last = std.num.max(last, number_of(c)?) }
+        case.id = "c${last + 1}"
+    }
+    let id = case.id.clone()
+    if same is .Some(i) { p.cases[i] = move case } else { p.cases.push(move case) }
+    let out = ""
+    for c in p.cases {
+        out.push(bloodify.json.dump(bloodify.cases.to_json(c), bloodify.json.Layout {}))
+        out.push("\n")
+    }
+    write(p.root, "cases.jsonl", out)?
+    id
+}

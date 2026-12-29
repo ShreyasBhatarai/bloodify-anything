@@ -1,0 +1,91 @@
+namespace bloodify.original
+
+/// The original's command, as it was given, if there was one.
+fn command(p: bloodify.project.Project) -> Option<Vec<Vec<u32>>> fails { bloodify.cases.Damaged } {
+    let argv: Vec<Vec<u32>> = []
+    let .Some(v) = bloodify.cases.find_in(p.config, "original") else { return .None }
+    if v is .Null { return .None }
+    if v is .List { items } {
+        for a in items { if a is .Text { value } { argv.push(value.clone()) } }
+        if argv.len() == items.len() { return .Some(argv) }
+    }
+    fail bloodify.cases.Damaged { why: "config.json: 'original' is not a list of texts" }
+}
+
+fn is_version(t: [u32]) -> bool {
+    for c in t { if c != 46 && !bloodify.unicode.is_decimal(c) { return false } }
+    true
+}
+
+/// True for python -m NAME, also as -um NAME or -mNAME; not for an -m that belongs to the script.
+pub fn runs_module(argv: Vec<Vec<u32>>) -> bool {
+    let parts = bloodify.text.split(argv[0], 47)
+    let name = parts[parts.len() - 1].clone()
+    if !bloodify.text.starts_with(name, bloodify.text.of("python")) || !is_version(name.view_of()[6..name.len()]) { return false }
+    let i: u64 = 1
+    while i < argv.len() {
+        let a = bloodify.text.show(argv[i])
+        i += 1
+        if a == "-W" || a == "-X" { i += 1; continue }  // its value
+        if !a.starts_with("-") || a == "-" { return false }
+        let k: u64 = 1
+        while k < a.len() && "bBdEiIOPqRsSuvx".contains(a[k..k + 1]) { k += 1 }
+        if k < a.len() && a.byte(k) == 109 { return true }
+        if a == "-c" { return false }
+    }
+    false
+}
+
+/// Whether a program of that name could be started from here.
+fn is_program(t: Vec<u32>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(bloodify.text.show(t), .AllowScripts) is .Some(_)
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_)
+}
+
+/// os.path.normpath, which keeps two slashes at the start: POSIX lets them have a meaning of their own.
+fn normalize(path: str) -> str {
+    let clean = std.path.normalize(path)
+    if path.starts_with("//") && !path.starts_with("///") { "/$clean" } else { clean }
+}
+
+/// The original's argv with project paths made absolute, since cases run in temporary folders.
+pub fn argv(p: bloodify.project.Project) -> Vec<Vec<u32>>
+    needs { std.sys.Env, std.sys.Fs } fails { bloodify.cases.Usage, bloodify.cases.Damaged } {
+    let given = command(p)? ?? []
+    if given.is_empty() { fail bloodify.cases.Usage { why: "no original yet: use record --original \"python3 app.py\"" } }
+    let out: Vec<Vec<u32>> = []
+    for i in 0..given.len() {
+        let a = given[i].clone()
+        let here = std.path.join(p.root, bloodify.text.show(a))
+        let on_path = i == 0 && !bloodify.text.has(a, 47) && is_program(a)
+        out.push(if !a.is_empty() && exists(here) && !on_path { bloodify.text.of(normalize(here)) } else { a })
+    }
+    if !is_program(out[0]) {
+        fail bloodify.cases.Usage { why: "cannot run the original: ${bloodify.text.repr(out[0])} not found or not executable" }
+    }
+    out
+}
+
+/// Remembers the original's command.
+pub fn set(mut p: bloodify.project.Project, line: Vec<u32>)
+    needs { std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, bloodify.cases.Usage, bloodify.cases.Damaged } {
+    let given = try { bloodify.shell.split(line)? } catch {
+        bloodify.shell.Bad { why } => fail bloodify.cases.Usage { why: "--original: $why" },
+    }
+    if given.is_empty() { fail bloodify.cases.Usage { why: "--original is empty" } }
+    if runs_module(given) {
+        fail bloodify.cases.Usage {
+            why: "python -m cannot find the module, since each case runs in its own folder; use the path of a script instead, such as --original \"python3 app.py\"",
+        }
+    }
+    if command(p)? is .Some(previous) && !p.cases.is_empty() && previous != given {
+        fail bloodify.cases.Usage { why: "cases were recorded from another original; remove .bloodify/cases.jsonl first" }
+    }
+    p.set("original", bloodify.json.Value.List { items: [bloodify.json.Value.Text { value: a.clone() } for a in given] })
+    let _checked = argv(p)?
+    p.save_config()?
+}

@@ -1,0 +1,10 @@
+namespace bloodify.shell
+
+fn words(s: str) -> str {
+    try { std.text.join([bloodify.text.ascii(w) for w in split(bloodify.text.of(s))?], " ") } catch { Bad { why } => why }
+}
+
+test "splits like a shell" {
+    assert words(r#"a 'b c'"d"  "" e\ f "\x\"" # g"#) == r#"'a' 'b cd' '' 'e f' '\\x"' '#' 'g'"#
+    assert words("") == "" && words("a 'b") == "No closing quotation" && words("a\\") == "No escaped character"
+}

@@ -1,0 +1,117 @@
+namespace bloodify.shrink
+
+/// How a text is taken apart.
+@derive(Copy, Eq) enum Split { Lines, Tokens, Chars }
+
+fn split(how: Split, t: Vec<u32>) -> Vec<Vec<u32>> {
+    match how {
+        .Lines => bloodify.text.split_lines(t),
+        .Tokens => bloodify.tokens.tokens(t),
+        .Chars => [[c] for c in t],
+    }
+}
+
+/// `known` is what a text may name outside the program's folder. `late` says that time ran out.
+struct Search { case: bloodify.cases.Case, known: Vec<Vec<u32>>, until: u64, jobs: u64, late: bool }
+
+/// The case with another text at `site`: the number of a file, or none for stdin.
+fn put(c: bloodify.cases.Case, site: Option<u64>, t: Vec<u32>) -> bloodify.cases.Case {
+    let out = c.clone()
+    if bloodify.cases.untext(t) is .Some(data) {
+        if site is .Some(i) { out.files[i].data = data.clone() } else { out.stdin = data.clone() }
+    }
+    out
+}
+
+/// Keeps the first of the texts that still fails, and answers which one it was.
+fn first<E>(mut s: Search, site: Option<u64>, texts: Vec<Vec<u32>>, failing: Vec<bloodify.cases.Case> -> Vec<bool> from { failing } fails E)
+    -> Option<u64> needs { std.sys.Clock } fails { E } {
+    if std.sys.Clock.now() > s.until { s.late = true; return .None }
+    let good = [i for i in 0..texts.len() if bloodify.vary.is_safe(s.known, texts[i])]
+    if good.is_empty() { return .None }
+    let trials = [put(s.case, site, texts[i]) for i in good]
+    let answers = failing(trials)?
+    for k in 0..good.len() {
+        if answers[k] {
+            s.case = trials[k].clone()
+            return .Some(good[k])
+        }
+    }
+    .None
+}
+
+fn without(parts: Vec<Vec<u32>>, from: u64, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..parts.len() {
+        if i < from || i >= from + count { for c in parts[i] { out.push(c) } }
+    }
+    out
+}
+
+/// Removes pieces, large ones first.
+fn cut<E>(mut s: Search, site: Option<u64>, t: Vec<u32>, how: Split, failing: Vec<bloodify.cases.Case> -> Vec<bool> from { failing } fails E)
+    -> Vec<u32> needs { std.sys.Clock } fails { E } {
+    let parts = split(how, t)
+    let size = parts.len()
+    while size > 0 {
+        let i: u64 = 0
+        while i < parts.len() {
+            let texts: Vec<Vec<u32>> = []
+            let at = i
+            while at < parts.len() && texts.len() < s.jobs {
+                texts.push(without(parts, at, size))
+                at += size
+            }
+            let won = first<E>(mut s, site, texts, failing)?
+            if s.late { return bloodify.text.concat(parts) }
+            if won is .Some(k) {
+                i += k * size
+                let rest = parts.slice(0, i)
+                for k in i + size..parts.len() { rest.push(parts[k].clone()) }
+                parts = rest
+            } else {
+                i = at
+            }
+        }
+        size = size / 2
+    }
+    bloodify.text.concat(parts)
+}
+
+/// Puts 1 in place of each number and a in place of each word.
+fn simplify<E>(mut s: Search, site: Option<u64>, t: Vec<u32>, failing: Vec<bloodify.cases.Case> -> Vec<bool> from { failing } fails E)
+    needs { std.sys.Clock } fails { E } {
+    let parts = bloodify.tokens.tokens(t)
+    for i in 0..parts.len() {
+        let old = parts[i].clone()
+        let is_word = bloodify.unicode.is_alpha(old[0]) || (old.len() > 2 && old[0] == 34)
+        let plain: Vec<u32> = if bloodify.tokens.is_number(old) { [49] } else if is_word { [97] } else { old.clone() }
+        if old == plain || (old.len() == 1 && old[0] < 128) { continue }
+        parts[i] = plain
+        if first<E>(mut s, site, [bloodify.text.concat(parts)], failing)? is .None { parts[i] = old }
+        if s.late { return }
+    }
+}
+
+/// Removes, then simplifies, parts of the input while it still fails in the same way.
+///
+/// `failing` says for each case whether it does. `jobs` candidates are tried at once and the first in order
+/// wins, so the result does not depend on speed unless time runs out.
+pub fn shrink<E>(case: bloodify.cases.Case, known: Vec<Vec<u32>>, until: u64, jobs: u64,
+    failing: Vec<bloodify.cases.Case> -> Vec<bool> from { failing } fails E) -> bloodify.cases.Case
+    needs { std.sys.Clock } fails { E } {
+    let s = Search { case: case.clone(), known: known.clone(), until, jobs, late: false }
+    let before = ""
+    while !s.late && before != bloodify.cases.key(s.case) {
+        before = bloodify.cases.key(s.case)
+        for n in 0..s.case.files.len() + 1 {
+            let site: Option<u64> = if n == 0 { .None } else { .Some(n - 1) }
+            let t = bloodify.cases.text(if n == 0 { s.case.stdin.clone() } else { s.case.files[n - 1].data.clone() })
+            for how in [Split.Lines, Split.Tokens, Split.Chars] {
+                if !s.late { t = cut<E>(mut s, site, t, how, failing)? }
+            }
+            if !s.late { simplify<E>(mut s, site, t, failing)? }
+        }
+    }
+    s.case
+}

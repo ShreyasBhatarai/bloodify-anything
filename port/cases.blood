@@ -1,0 +1,181 @@
+namespace bloodify.cases
+
+/// Where Bloodify was used wrongly; the message says what to do.
+pub struct Usage { why: str }
+
+/// A file in .bloodify that is not what Bloodify writes there.
+pub struct Damaged { why: str }
+
+pub struct File { name: Vec<u32>, data: str }
+
+/// `data` is nothing when the program deleted the file.
+pub struct Change { name: Vec<u32>, data: Option<str> }
+
+/// What a program did with one case. `out`, `err` and the contents of files are base64.
+pub struct Answer {
+    id: Vec<u32>, code: i64, out: str, err: str, files: Vec<Change>, timeout: bool = false, truncated: bool = false,
+}
+
+/// One input. `stdin` and the contents of files are base64. The parts after `files` are only on stored cases.
+pub struct Case {
+    args: Vec<Vec<u32>>, stdin: str = "", files: Vec<File> = [], expected: Option<Answer> = .None,
+    unstable: Option<bool> = .None, found: Option<Vec<u32>> = .None, id: str = "",
+}
+
+pub fn b64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
+
+/// base64 as text, lossless for any bytes. What is read from a file was checked to be base64 by `b64_field`.
+pub fn text(data: str) -> Vec<u32> { bloodify.text.decode(std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? []) }
+
+/// Text as base64, or nothing if it has a surrogate that stands for no byte.
+pub fn untext(t: [u32]) -> Option<str> {
+    let .Some(bytes) = bloodify.text.encode(t) else { return .None }
+    .Some(b64(bytes.view_of()))
+}
+
+/// A new case. The files hold bytes, already in base64.
+pub fn make(args: Vec<Vec<u32>>, stdin: str, files: Vec<File>) -> Case fails { Usage } {
+    for f in files {
+        let bad = f.name.is_empty() || f.name[0] == 47
+        for part in bloodify.text.split(f.name, 47) { bad = bad || part == [46u32, 46] }
+        if bad { fail Usage { why: "file path must be inside the project: ${bloodify.text.repr(f.name)}" } }
+    }
+    for a in args {
+        if bloodify.text.has(a, 0) { fail Usage { why: "an argument cannot contain a NUL character" } }
+    }
+    Case { args: args.clone(), stdin: stdin.clone(), files: files.clone() }
+}
+
+fn text_value(s: str) -> bloodify.json.Value { bloodify.json.Value.Text { value: bloodify.text.of(s) } }
+
+fn member(name: str, move value: bloodify.json.Value) -> bloodify.json.Member {
+    bloodify.json.Member { key: bloodify.text.of(name), value }
+}
+
+pub fn files_value(files: Vec<File>) -> bloodify.json.Value {
+    bloodify.json.Value.Object {
+        members: [bloodify.json.Member { key: f.name.clone(), value: text_value(f.data) } for f in files],
+    }
+}
+
+pub fn args_value(args: Vec<Vec<u32>>) -> bloodify.json.Value {
+    bloodify.json.Value.List { items: [bloodify.json.Value.Text { value: a.clone() } for a in args] }
+}
+
+/// The input of a case as one text: two cases with the same key are the same input.
+pub fn key(c: Case) -> str {
+    let parts = bloodify.json.Value.List { items: [args_value(c.args), text_value(c.stdin), files_value(c.files)] }
+    bloodify.json.dump(parts, bloodify.json.Layout { sort_keys: true })
+}
+
+pub fn answer_value(a: Answer) -> bloodify.json.Value {
+    let files: Vec<bloodify.json.Member> = []
+    for f in a.files {
+        files.push(bloodify.json.Member {
+            key: f.name.clone(), value: if f.data is .Some(d) { text_value(d) } else { bloodify.json.Value.Null },
+        })
+    }
+    bloodify.json.Value.Object { members: [
+        member("id", bloodify.json.Value.Text { value: a.id.clone() }),
+        member("code", bloodify.json.Value.Int { digits: "${a.code}" }),
+        member("out", text_value(a.out)),
+        member("err", text_value(a.err)),
+        member("files", bloodify.json.Value.Object { members: files }),
+        member("timeout", bloodify.json.Value.Bool { value: a.timeout }),
+        member("truncated", bloodify.json.Value.Bool { value: a.truncated }),
+    ] }
+}
+
+pub fn to_json(c: Case) -> bloodify.json.Value {
+    let members: Vec<bloodify.json.Member> = [
+        member("args", args_value(c.args)), member("stdin", text_value(c.stdin)), member("files", files_value(c.files)),
+    ]
+    if c.expected is .Some(a) { members.push(member("expected", answer_value(a))) }
+    if c.unstable is .Some(b) { members.push(member("unstable", bloodify.json.Value.Bool { value: b })) }
+    if c.found is .Some(t) { members.push(member("found", bloodify.json.Value.Text { value: t.clone() })) }
+    if !c.id.is_empty() { members.push(member("id", text_value(c.id))) }
+    bloodify.json.Value.Object { members }
+}
+
+// Reading. Each function takes the object and the name of the field.
+
+pub fn find_in(members: [bloodify.json.Member], name: str) -> Option<view bloodify.json.Value> {
+    let wanted = bloodify.text.of(name)
+    for i in 0..members.len() { if members[i].key == wanted { return .Some(members[i].value) } }
+    .None
+}
+
+pub fn find(v: bloodify.json.Value, name: str) -> Option<view bloodify.json.Value> {
+    if v is .Object { members } { return find_in(members.view_of(), name) }
+    .None
+}
+
+pub fn field(v: bloodify.json.Value, name: str) -> view bloodify.json.Value fails { Damaged } {
+    let .Some(x) = find(v, name) else { fail Damaged { why: "'$name' is missing" } }
+    x
+}
+
+pub fn text_field(v: bloodify.json.Value, name: str) -> Vec<u32> fails { Damaged } {
+    if field(v, name)? is .Text { value } { return value.clone() }
+    fail Damaged { why: "'$name' is not a text" }
+}
+
+pub fn as_b64(v: bloodify.json.Value, name: str) -> str fails { Damaged } {
+    if v is .Text { value } {
+        let s = bloodify.text.show(value)
+        if (try std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard)) is .Ok(_) { return s }
+    }
+    fail Damaged { why: "'$name' is not base64" }
+}
+
+pub fn b64_field(v: bloodify.json.Value, name: str) -> str fails { Damaged } { as_b64(field(v, name)?, name)? }
+
+pub fn int_field(v: bloodify.json.Value, name: str) -> i64 fails { Damaged } {
+    if field(v, name)? is .Int { digits } {
+        let n: Option<i64> = try std.num.parse_i64(digits)
+        if n is .Some(n) { return n }
+    }
+    fail Damaged { why: "'$name' is not a whole number" }
+}
+
+pub fn bool_field(v: bloodify.json.Value, name: str) -> bool fails { Damaged } {
+    if field(v, name)? is .Bool { value } { return value }
+    fail Damaged { why: "'$name' is not true or false" }
+}
+
+pub fn list_field(v: bloodify.json.Value, name: str) -> [bloodify.json.Value] fails { Damaged } {
+    if field(v, name)? is .List { items } { return items.view_of() }
+    fail Damaged { why: "'$name' is not a list" }
+}
+
+pub fn members_field(v: bloodify.json.Value, name: str) -> [bloodify.json.Member] fails { Damaged } {
+    if field(v, name)? is .Object { members } { return members.view_of() }
+    fail Damaged { why: "'$name' is not an object" }
+}
+
+pub fn answer_from(v: bloodify.json.Value) -> Answer fails { Damaged } {
+    let files: Vec<Change> = []
+    for m in members_field(v, "files")? {
+        files.push(Change { name: m.key.clone(), data: if m.value is .Null { .None } else { .Some(as_b64(m.value, "files")?) } })
+    }
+    Answer {
+        id: if find(v, "id") is .Some(_) { text_field(v, "id")? } else { [] }, code: int_field(v, "code")?,
+        out: b64_field(v, "out")?, err: b64_field(v, "err")?, files, timeout: bool_field(v, "timeout")?,
+        truncated: if find(v, "truncated") is .Some(_) { bool_field(v, "truncated")? } else { false },
+    }
+}
+
+pub fn from_json(v: bloodify.json.Value) -> Case fails { Damaged } {
+    let c = Case { args: [], stdin: b64_field(v, "stdin")? }
+    for a in list_field(v, "args")? {
+        if a is .Text { value } { c.args.push(value.clone()) } else { fail Damaged { why: "'args' is not a list of texts" } }
+    }
+    for m in members_field(v, "files")? { c.files.push(File { name: m.key.clone(), data: as_b64(m.value, "files")? }) }
+    if find(v, "expected") is .Some(a) { c.expected = .Some(answer_from(a)?) }
+    if find(v, "unstable") is .Some(_) { c.unstable = .Some(bool_field(v, "unstable")?) }
+    if find(v, "found") is .Some(_) { c.found = .Some(text_field(v, "found")?) }
+    if find(v, "id") is .Some(x) {
+        if x is .Text { value } { c.id = bloodify.text.show(value) } else if !(x is .Null) { fail Damaged { why: "'id' is not a text" } }
+    }
+    c
+}

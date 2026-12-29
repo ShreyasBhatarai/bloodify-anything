@@ -1,0 +1,54 @@
+namespace bloodify.posix
+
+/// C library calls that Blood's standard library does not offer in this form. Paths end with a zero byte.
+shareable extern service Libc {
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
+    fn readlink(@ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "readlink";
+    fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    fn signal(signal: i32, handler: u64) -> u64 = "signal";
+}
+
+/// Why something could not be done, in the words of Python's OSError.
+pub struct Failed { why: str }
+
+pub fn failed(e: std.sys.IoError, path: str) -> Failed {
+    let number: i32 = match e.kind {
+        .NotPermitted => 1, .NotFound => 2, .Denied => 13, .Exists => 17, .NotDir => 20, .IsDir => 21, .Invalid => 22,
+        .BrokenPipe => 32, .Other { code } => code, _ => 0,
+    }
+    Failed { why: "[Errno $number] ${e.kind.message()}${if path.len() > 0 { ": $path" } else { "" }}" }
+}
+
+/// The path in quotes, as Python shows it.
+pub fn quoted(path: [u8]) -> str { bloodify.text.repr(bloodify.text.decode(path)) }
+
+fn closed(path: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(path)
+    b.push_byte(0)
+    b
+}
+
+pub fn set_mode(path: str, mode: u32) needs { Libc } { let _ = Libc.chmod(closed(std.bytes.of_str(path)).view_of(), mode) }
+
+pub fn make_readable(path: [u8]) needs { Libc } { let _ = Libc.chmod(closed(path).view_of(), 0o600) }
+
+/// What a link points to, or `None` if it cannot be read.
+pub fn link_target(path: [u8]) -> Option<Vec<u8>> needs { Libc } {
+    let into: Vec<u8> = std.Vec.filled(4096, 0)
+    let n = try { Libc.readlink(closed(path).view_of(), mut into)? } catch { std.os.Errno { .. } => return .None }
+    into.truncate(n.to_u64())
+    .Some(into)
+}
+
+/// Lets the signal end a program again. A shell starts background jobs with SIGINT ignored, and the programs that this one
+/// starts would inherit that.
+pub fn default_signal(s: std.sys.Signal) needs { Libc } { let _ = Libc.signal(s.number(), 0) }
+
+/// Kills a program and every child that it left behind.
+pub fn kill_group(pid: u32) needs { Libc } { let _ = Libc.kill(-pid.to_i32(), 9) }
+
+pub fn tell(pid: u32, s: std.sys.Signal) needs { Libc } { let _ = Libc.kill(pid.to_i32(), s.number()) }
+
+/// Ends this process the way a program ended by `signal` ends.
+pub fn die_by(signal: u8) needs { Libc, std.sys.Process } { let _ = Libc.kill(std.sys.Process.pid().to_i32(), signal.to_i32()) }

@@ -1,0 +1,17 @@
+namespace bloodify.args
+
+fn read(words: Vec<str>) -> Parsed fails { Stop } { parse([bloodify.text.of(w) for w in words])? }
+
+fn refused(words: Vec<str>) -> u8 { try { let _ = read(words)?; 0 } catch { Stop { code, .. } => code } }
+
+test "reads options as argparse does" {
+    let p = read(["check", "--port=x", "--seco", "5", "--seed", "-7"])?
+    assert p.command == "check" && p.value("--port") == .Some(bloodify.text.of("x"))
+    assert p.value("--seconds") == .Some(bloodify.text.of("5")) && p.value("--seed") == .Some(bloodify.text.of("-7"))
+    assert read(["record", "--case", "a", "--case", "b"])?.values("--case").len() == 2
+}
+
+test "refuses what argparse refuses" {
+    assert refused([]) == 2 && refused(["nothing"]) == 2 && refused(["check", "--se", "1"]) == 2
+    assert refused(["check", "--seconds", "abc"]) == 2 && refused(["check", "--port"]) == 2 && refused(["report", "x"]) == 2
+}

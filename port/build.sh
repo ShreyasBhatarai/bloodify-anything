@@ -37,7 +37,7 @@ build() { # NAME ENTRY
     else
         system=linux machine=$(value arch | sed 's/amd64/x86_64/')
     fi
-    blood "blood build $2 -o program"
+    blood "BLOOD_NO_RELR=1 blood build $2 -o program"  # else it needs glibc 2.36: Ubuntu 22.04 is older
     chmod 755 "$work/program"
     mv "$work/program" "$here/out/$1-$system-$machine"
     [ "$(uname -s) $(uname -m)" = "Darwin x86_64" ] || return 0

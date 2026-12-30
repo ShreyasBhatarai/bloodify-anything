@@ -52,11 +52,14 @@ pub fn is_ignored(s: std.sys.Signal) -> bool needs { Libc } {
     ignored
 }
 
-/// Kills a program and every child that it left behind.
-pub fn kill_group(pid: u32) needs { Libc } { let _ = Libc.kill(-pid.to_i32(), 9) }
+/// Blood gives 0 as the id of a program that has ended, and for `kill` 0 means our own process group, with whatever started us.
+fn send(pid: i32, signal: i32) needs { Libc } { if pid != 0 { let _ = Libc.kill(pid, signal) } }
 
-pub fn tell(pid: u32, s: std.sys.Signal) needs { Libc } { let _ = Libc.kill(pid.to_i32(), s.number()) }
-pub fn tell_group(pid: u32, s: std.sys.Signal) needs { Libc } { let _ = Libc.kill(-pid.to_i32(), s.number()) }
+/// Kills a program and every child that it left behind.
+pub fn kill_group(pid: u32) needs { Libc } { send(-pid.to_i32(), 9) }
+
+pub fn tell(pid: u32, s: std.sys.Signal) needs { Libc } { send(pid.to_i32(), s.number()) }
+pub fn tell_group(pid: u32, s: std.sys.Signal) needs { Libc } { send(-pid.to_i32(), s.number()) }
 
 /// Ends this process the way a program ended by `signal` ends.
 pub fn die_by(signal: u8) needs { Libc, std.sys.Process } { let _ = Libc.kill(std.sys.Process.pid().to_i32(), signal.to_i32()) }

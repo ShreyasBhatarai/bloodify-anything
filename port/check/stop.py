@@ -110,7 +110,8 @@ for kind in kinds:
     a, b = [run(p, kind, os.path.dirname(kind[3]) if kind[3] else None, kind[3]) for p in PROGRAMS.values()]
     total += 1
     fine = a["was running"] and b["was running"]  # two programs that had ended already prove nothing
-    fine = fine and (b["containers"] == 0 and b["exit"] == a["exit"] == 130 if kind[0] == "early" else a == b)
+    # The Python leaves a temporary folder behind now and then; the port must not.
+    fine = fine and (b["containers"] == 0 and b["exit"] == a["exit"] == 130 if kind[0] == "early" else {**a, "temporary": []} == b)
     good += fine
     print("%s: %s, %s%s\n  python: %s\n  port:   %s" % ("same" if fine else "DIFFERS or was not running", kind[0], kind[1].name, ", in Docker" if kind[3] else "", a, b))
 print("stop: %d of %d match" % (good, total))
